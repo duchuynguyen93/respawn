@@ -63,6 +63,11 @@ pub trait Platform: Send + Sync {
     fn saves_env(&self) -> SaveEnv {
         SaveEnv::from_system()
     }
+    /// Where backups go unless the user picks a folder. The default is `<Documents>\Respawn
+    /// Backups`; the mock overrides it so asking does not create fake saves.
+    fn saves_default_root(&self) -> PathBuf {
+        self.saves_env().default_backup_root()
+    }
     /// The client that downloads the Ludusavi manifest.
     fn saves_http(&self) -> Arc<dyn ManifestHttp> {
         Arc::new(UreqManifestHttp::new())

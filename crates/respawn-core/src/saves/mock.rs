@@ -100,6 +100,11 @@ pub fn seed(base: &Path) -> SaveEnv {
         2,
     );
     file(
+        home.join("AppData/Roaming/EldenRing/GraphicsConfig.xml"),
+        700,
+        6,
+    );
+    file(
         home.join("AppData/Roaming/StardewValley/Saves/Sunny_375123/Sunny_375123"),
         6_400,
         3,

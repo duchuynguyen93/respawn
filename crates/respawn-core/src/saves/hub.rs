@@ -234,7 +234,7 @@ impl SavesHub {
                 entries: 0,
                 error: None,
             },
-            default_root: platform.saves_env().default_backup_root(),
+            default_root: platform.saves_default_root(),
         }));
         let sink: Sink = Arc::new(sink);
         let (tx, rx) = mpsc::channel();
@@ -303,7 +303,7 @@ impl SavesHub {
         let root = config
             .backup_root
             .clone()
-            .unwrap_or_else(|| env.default_backup_root());
+            .unwrap_or_else(|| self.platform.saves_default_root());
         Ctx {
             config,
             env,
@@ -669,6 +669,15 @@ impl Worker {
     }
 
     fn resolve(&mut self, game: &Game, ctx: &Ctx) -> (bool, Vec<String>, SaveScan) {
+        self.resolve_with(game, ctx, ctx.config.include_config)
+    }
+
+    fn resolve_with(
+        &mut self,
+        game: &Game,
+        ctx: &Ctx,
+        include_config: bool,
+    ) -> (bool, Vec<String>, SaveScan) {
         self.ensure_known(game, &ctx.games);
         let entries = self
             .subset
@@ -676,7 +685,11 @@ impl Worker {
             .map(|s| s.entries_for(game))
             .unwrap_or_default();
         let known = !entries.is_empty() || ctx.config.extra_paths.contains_key(game.id.as_str());
-        let patterns = patterns_for(game, &entries, &ctx.config, &ctx.env);
+        let config = SavesConfig {
+            include_config,
+            ..ctx.config.clone()
+        };
+        let patterns = patterns_for(game, &entries, &config, &ctx.env);
         let sc = scan(&patterns, game.install_dir.as_deref());
         (known, patterns, sc)
     }
@@ -728,7 +741,9 @@ impl Worker {
     }
 
     fn restore_game(&mut self, game: &Game, zip: &Path, ctx: &Ctx) {
-        let (_, patterns, _) = self.resolve(game, ctx);
+        // `include_config` is forced on: a backup made while it was on must stay restorable
+        // after the user turns it off (the paths are checked against the game's save paths).
+        let (_, patterns, _) = self.resolve_with(game, ctx, true);
         let dir = Self::game_dir(ctx, game);
         let res = restore(&RestoreRequest {
             game_id: game.id.as_str(),

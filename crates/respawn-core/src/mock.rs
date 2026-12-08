@@ -503,6 +503,15 @@ impl Platform for MockPlatform {
             .clone()
     }
 
+    fn saves_default_root(&self) -> PathBuf {
+        match &*self.saves_env.lock().unwrap() {
+            Some(env) => env.default_backup_root(),
+            None => self
+                .data_dir
+                .join("mock-saves/home/Documents/Respawn Backups"),
+        }
+    }
+
     fn saves_http(&self) -> Arc<dyn ManifestHttp> {
         self.saves_http.clone()
     }

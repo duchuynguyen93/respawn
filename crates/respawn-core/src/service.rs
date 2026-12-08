@@ -1425,6 +1425,7 @@ mod tests {
             BackupOutcome, ManifestState, SavesConfig, SavesErrorKind, SavesEvent, SavesStatus,
         };
 
+        const ELDEN: &str = "steam:1245620";
         const STARDEW: &str = "steam:413150";
         const HADES: &str = "steam:1145350";
 
@@ -1632,6 +1633,49 @@ mod tests {
                 .filter(|n| !n.contains("before-restore"))
                 .collect();
             assert_eq!(zips.len(), 2, "{zips:?}");
+        }
+
+        #[test]
+        fn a_backup_with_config_files_stays_restorable_after_the_switch_is_turned_off() {
+            let rig = saves_rig(Arc::new(MockManifestHttp::new()));
+            let root = rig.enable_saves();
+            let cfg = |include_config| {
+                ServiceCommand::SavesSetConfig(SavesConfig {
+                    enabled: true,
+                    backup_root: Some(root.clone()),
+                    include_config,
+                    ..SavesConfig::default()
+                })
+            };
+            rig.handle.send(cfg(true));
+            rig.handle.send(ServiceCommand::SavesBackupNow(id(ELDEN)));
+            let BackupOutcome::Created(info) = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::BackupDone { outcome, .. }) => {
+                    Some(outcome.clone())
+                }
+                _ => None,
+            }) else {
+                panic!()
+            };
+            assert_eq!(info.files, 3, "two saves and the config file");
+            let ini = rig
+                ._dir
+                .path()
+                .join("mock-saves/home/AppData/Roaming/EldenRing/GraphicsConfig.xml");
+            let good = std::fs::read(&ini).unwrap();
+            std::fs::write(&ini, b"broken").unwrap();
+            rig.handle.send(cfg(false));
+            rig.handle.send(ServiceCommand::SavesRestore {
+                game: id(ELDEN),
+                backup: info.path,
+            });
+            let report = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::RestoreDone { report, .. }) => Some(report.clone()),
+                ServiceEvent::Saves(SavesEvent::Error { message, .. }) => panic!("{message}"),
+                _ => None,
+            });
+            assert_eq!(report.restored.len(), 3);
+            assert_eq!(std::fs::read(&ini).unwrap(), good);
         }
 
         #[test]
