@@ -1,0 +1,32 @@
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+use crate::audio::AudioBackend;
+use crate::model::Launch;
+use crate::scan::ScanOutcome;
+use crate::store::Settings;
+use crate::watch::ProcInfo;
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("cannot launch: {0}")]
+    Launch(String),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+}
+
+/// Everything that touches the OS. `MockPlatform` implements it for development off Windows.
+pub trait Platform: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn scan(&self, settings: &Settings) -> Vec<ScanOutcome>;
+    fn launch(&self, launch: &Launch) -> Result<(), PlatformError>;
+    fn processes(&self) -> Vec<ProcInfo>;
+    /// A backend for the calling thread (on Windows, COM is per thread).
+    fn audio(&self) -> Box<dyn AudioBackend>;
+    fn data_dir(&self) -> PathBuf;
+    /// Local time zone offset east of UTC, used to cut play-time days.
+    fn utc_offset_secs(&self) -> i64 {
+        0
+    }
+}

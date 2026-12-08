@@ -1,0 +1,10 @@
+[package]
+name = "respawn-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+respawn-core = { path = "../respawn-core" }
+respawn-win = { path = "../respawn-win" }
