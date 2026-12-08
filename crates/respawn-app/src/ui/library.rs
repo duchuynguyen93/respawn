@@ -37,8 +37,16 @@ fn source_letter(source: Source) -> &'static str {
     }
 }
 
+/// First letter or digit of a title, upper-cased; `?` when there is none.
+fn initial(title: &str) -> String {
+    title
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_string(), |c| c.to_uppercase().to_string())
+}
+
 /// The cover at exactly `w` x `h`: the image when it is ready, otherwise the placeholder
-/// (deterministic dark gradient, title bottom-left, source mark top-right). `text_size` of 0
+/// (deterministic dark gradient, large faint initial, source mark top-right). `text_size` of 0
 /// leaves the placeholder without text, for the tiny rail thumbnails.
 pub fn cover_fill(
     game: &Game,
@@ -89,17 +97,17 @@ pub fn cover_fill(
                     .child(source_letter(game.source)),
             )
             .child(
+                // The title is written under the card; here only a large faint initial.
                 div()
                     .absolute()
-                    .left(px(text_size * 0.8))
-                    .right(px(text_size * 0.8))
-                    .bottom(px(text_size * 0.8))
-                    .line_clamp(3)
-                    .text_size(px(text_size))
-                    .line_height(relative(1.2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(gpui_kit::white())
-                    .child(title.to_string()),
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(text_size * 4.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(gpui_kit::white().opacity(0.16))
+                    .child(initial(title)),
             );
     }
     d.into_any_element()

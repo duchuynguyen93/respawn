@@ -154,6 +154,10 @@ impl RespawnApp {
                         })
                     })
                 };
+                let release: ReleaseFn = {
+                    let (me, exe) = (me.clone(), exe.clone());
+                    Rc::new(move |_, cx| me.update(cx, |app, _| app.finish_session_volume(&exe)))
+                };
                 let mute_exe = exe.clone();
                 div()
                     .id(("mix", i))
@@ -203,7 +207,7 @@ impl RespawnApp {
                         volume,
                         muted,
                         change,
-                        Rc::new(|_, _| {}),
+                        release,
                     )))
                     .child(
                         div()
@@ -493,7 +497,7 @@ impl RespawnApp {
             .when(open, |d| d.child(list))
     }
 
-    fn field(&self, input: &Entity<gpui_kit::component::input::InputState>) -> Div {
+    fn field(&self, input: Option<&Entity<gpui_kit::component::input::InputState>>) -> Div {
         div()
             .h(px(40.))
             .px(px(12.))
@@ -501,14 +505,12 @@ impl RespawnApp {
             .items_center()
             .rounded(px(10.))
             .bg(theme::color(theme::SURFACE_2))
-            .child(
-                div().w_full().child(
-                    Input::new(input)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false),
-                ),
-            )
+            .child(div().w_full().children(input.map(|input| {
+                Input::new(input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+            })))
     }
 
     fn device_picker(
@@ -626,7 +628,7 @@ impl RespawnApp {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(self.field(&self.exe_input))
+                .child(self.field(self.inputs.as_ref().map(|i| &i.exe)))
                 .child(
                     div()
                         .text_size(px(11.))
@@ -781,7 +783,7 @@ impl RespawnApp {
                 ),
                 options,
             ))
-            .child(self.field(&self.app_input))
+            .child(self.field(self.inputs.as_ref().map(|i| &i.app)))
     }
 
     pub(super) fn editor_panel(&mut self, cx: &mut Context<Self>) -> Option<Div> {
@@ -808,7 +810,7 @@ impl RespawnApp {
                     .flex_col()
                     .gap(px(8.))
                     .child(overline(&self.tr("editor.name")))
-                    .child(self.field(&self.name_input)),
+                    .child(self.field(self.inputs.as_ref().map(|i| &i.name))),
             )
             .child(self.trigger_section(&p, pick, cx))
             .child(

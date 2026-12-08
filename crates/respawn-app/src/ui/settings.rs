@@ -80,14 +80,12 @@ impl RespawnApp {
             .items_center()
             .rounded(px(8.))
             .bg(theme::color(theme::SURFACE_2))
-            .child(
-                div().w_full().child(
-                    Input::new(&self.steam_input)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false),
-                ),
-            );
+            .child(div().w_full().children(self.inputs.as_ref().map(|i| {
+                Input::new(&i.steam)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+            })));
         let rescan = pill_button("rescan", Some("refresh-cw"), &self.tr("settings.rescan"))
             .on_click(cx.listener(|this, _, _, cx| this.rescan(cx)));
         let hidden = self.hidden_count();
@@ -128,16 +126,20 @@ impl RespawnApp {
             )));
 
         let windows_note = (!IS_WINDOWS).then(|| self.tr("settings.windows_only"));
+        // Not available off Windows: dimmed so it reads as disabled, not merely off.
+        let dim = |d: Div| d.when(!IS_WINDOWS, |d| d.opacity(0.4));
         let tray = Switch::new("tray")
             .checked(self.settings.close_to_tray)
             .color(theme::color(theme::ACCENT))
             .disabled(!IS_WINDOWS)
             .on_change(cx.listener(|this, v: &bool, _, cx| this.set_close_to_tray(*v, cx)));
+        let tray = dim(div().child(tray));
         let autostart = Switch::new("autostart")
             .checked(self.settings.start_with_windows)
             .color(theme::color(theme::ACCENT))
             .disabled(!IS_WINDOWS)
             .on_change(cx.listener(|this, v: &bool, _, cx| this.set_start_with_windows(*v, cx)));
+        let autostart = dim(div().child(autostart));
 
         let open_folder = pill_button(
             "open-data",

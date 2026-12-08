@@ -85,3 +85,6 @@
 "settings.open_data" = "Open data folder"
 "settings.copy_diag" = "Copy diagnostics"
 "settings.version" = "Version"
+"tray.open" = "Open Respawn"
+"tray.quit" = "Quit"
+"toast.autostart_failed" = "Could not change the Windows startup entry"

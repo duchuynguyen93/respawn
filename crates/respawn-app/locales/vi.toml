@@ -85,3 +85,6 @@
 "settings.open_data" = "Mở thư mục dữ liệu"
 "settings.copy_diag" = "Sao chép chẩn đoán"
 "settings.version" = "Phiên bản"
+"tray.open" = "Mở Respawn"
+"tray.quit" = "Thoát"
+"toast.autostart_failed" = "Không đổi được mục khởi động cùng Windows"

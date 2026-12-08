@@ -1,16 +1,22 @@
 //! Application state, the bridge to the background service, and every action the UI can take.
 //! Rendering lives in `ui/`.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use respawn_core::{
-    AppVolume, AudioProfile, AudioState, Filter, Flow, Game, GameId, Library, MockPlatform,
-    Platform, PlayStats, Service, ServiceCommand, ServiceConfig, ServiceEvent, ServiceHandle,
-    Session, Settings, Sort, Source, Store, Trigger, mock_sessions,
+    AppVolume, AudioProfile, AudioState, Filter, Flow, Game, GameId, Library, Platform, PlayStats,
+    Service, ServiceCommand, ServiceConfig, ServiceEvent, ServiceHandle, Session, Settings, Sort,
+    Source, Store, Trigger, covers as net_covers,
 };
+#[cfg(not(windows))]
+use respawn_core::{MockPlatform, mock_sessions};
+use respawn_win::tray::{self, TrayCommand, TrayEvent, TrayHandle};
 
 use crate::covers::{self, CoverCache, Lookup};
 use crate::i18n::{Lang, t, tf};
@@ -19,6 +25,11 @@ use crate::i18n::{Lang, t, tf};
 const PUMP: Duration = Duration::from_millis(100);
 const TOAST_FOR: Duration = Duration::from_millis(2200);
 const WARNINGS_KEPT: usize = 20;
+/// Minimum gap between two `SetAppVolume` sent while a mixer slider moves.
+const VOLUME_EVERY: Duration = Duration::from_millis(100);
+/// After release, service snapshots may still carry the old value for a moment.
+const VOLUME_HOLD: Duration = Duration::from_millis(600);
+#[cfg(not(windows))]
 pub const HS80_PROFILE: &str = "hs80-game";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,23 +57,28 @@ pub struct Editor {
 /// What `main` builds before the window exists: the platform and the store, with a fresh
 /// folder seeded with demo data.
 pub struct Boot {
-    pub platform: Arc<MockPlatform>,
+    pub platform: Arc<dyn Platform>,
     pub store: Store,
 }
 
 impl Boot {
-    /// M0 runs on the mock platform everywhere; M1 picks the Windows backend on Windows.
+    /// The Windows backend on Windows; everywhere else the mock platform, seeded with demo data.
     pub fn new() -> Self {
-        let platform = Arc::new(MockPlatform::new());
+        #[cfg(windows)]
+        let platform: Arc<dyn Platform> = Arc::new(respawn_win::WinPlatform::new());
+        #[cfg(not(windows))]
+        let platform: Arc<dyn Platform> = Arc::new(MockPlatform::new());
         let store = Store::new(platform.data_dir());
-        seed_demo(&store, &platform);
+        #[cfg(not(windows))]
+        seed_demo(&store);
         Boot { platform, store }
     }
 }
 
 /// Fills a fresh data folder with mock history, favourites and two audio profiles, so every
 /// screen has something to show. Runs before the service starts: it reads these files once.
-fn seed_demo(store: &Store, platform: &MockPlatform) {
+#[cfg(not(windows))]
+fn seed_demo(store: &Store) {
     if !store.has_sessions_file() {
         for s in mock_sessions(now_secs()) {
             if let Err(e) = store.append_session(&s) {
@@ -107,7 +123,6 @@ fn seed_demo(store: &Store, platform: &MockPlatform) {
             }],
             restore_on_exit: true,
         };
-        let _ = platform;
         if let Err(e) = store.save_profiles(&[hs80, stream]) {
             log::warn!("cannot seed profiles: {e}");
         }
@@ -132,19 +147,85 @@ fn seed_demo(store: &Store, platform: &MockPlatform) {
     }
 }
 
+/// Opens the window, or brings the open one to the front. The window shows the long-lived
+/// `app` entity; closing it does not drop the entity.
+pub fn show_window(app: &Entity<RespawnApp>, cx: &mut App) {
+    let current = app.read(cx).window;
+    if let Some(handle) = current
+        && cx.windows().contains(&handle)
+    {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        cx.activate(true);
+        return;
+    }
+    let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The title bar draws itself (see `ui`); traffic lights stay on macOS.
+        titlebar: Some(TitlebarOptions {
+            title: Some("Respawn".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(16.), px(14.))),
+        }),
+        window_min_size: Some(size(px(1100.), px(720.))),
+        ..component::TitleBar::window_options()
+    };
+    let view = app.clone();
+    match gpui_kit::open_window(options, cx, move |window, cx| {
+        view.update(cx, |a, cx| a.attach(window, cx));
+        view
+    }) {
+        Ok((handle, _)) => {
+            app.update(cx, |a, _| a.window = Some(handle));
+            cx.activate(true);
+        }
+        Err(e) => log::error!("cannot open window: {e}"),
+    }
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
+/// The text fields. They belong to one window, so they are built by [`RespawnApp::attach`] each
+/// time a window opens and dropped when it closes.
+#[derive(Clone)]
+pub struct Inputs {
+    pub search: Entity<InputState>,
+    pub name: Entity<InputState>,
+    pub exe: Entity<InputState>,
+    pub app: Entity<InputState>,
+    pub steam: Entity<InputState>,
+}
+
+/// A mixer slider being moved: the last value that went to the service, and the one waiting.
+struct VolumeDrag {
+    last_sent: Instant,
+    pending: Option<f32>,
+    /// Set on release; the entry is dropped `VOLUME_HOLD` later.
+    released: Option<Instant>,
+}
+
+/// What the tray asked for during one pump.
+#[derive(Default)]
+struct TrayRequests {
+    open: bool,
+    quit: bool,
+    /// Debug builds only: close the window as the close button would.
+    close_window: bool,
+}
+
+/// All state and the service. This entity outlives the window: with the tray on, closing the
+/// window only drops the view and the text fields, tracking and audio profiles keep running.
 pub struct RespawnApp {
     pub lang: Lang,
     pub page: Page,
     pub store: Store,
     pub platform: Arc<dyn Platform>,
     service: ServiceHandle,
-    events: std::sync::mpsc::Receiver<ServiceEvent>,
+    events: Receiver<ServiceEvent>,
 
     pub library: Library,
     pub sessions: Vec<Session>,
@@ -165,12 +246,19 @@ pub struct RespawnApp {
     pub detail_profile_open: bool,
     pub warnings: Vec<String>,
 
-    pub search: Entity<InputState>,
-    pub name_input: Entity<InputState>,
-    pub exe_input: Entity<InputState>,
-    pub app_input: Entity<InputState>,
-    pub steam_input: Entity<InputState>,
+    /// `Some` while a window is open.
+    pub inputs: Option<Inputs>,
+    window: Option<AnyWindowHandle>,
     pub focus: FocusHandle,
+
+    tray: Option<(TrayHandle, Receiver<TrayEvent>)>,
+    quitting: bool,
+    /// Debug builds only (`RESPAWN_DEBUG_TRAY`): behave as if a tray existed, see `debug_tray`.
+    fake_tray: bool,
+    cover_dir: Option<PathBuf>,
+    cover_done_tx: mpsc::Sender<GameId>,
+    cover_done: Receiver<GameId>,
+    volume_drags: HashMap<String, VolumeDrag>,
 
     pub toast: Option<(&'static str, Instant)>,
     /// Whole seconds of the last clock redraw, so the banner repaints once per second.
@@ -179,13 +267,22 @@ pub struct RespawnApp {
     pub page_scroll: ScrollHandle,
     pub detail_scroll: ScrollHandle,
     pub editor_scroll: ScrollHandle,
+    demo_started: bool,
+    /// Lives as long as the app: flushes the service on quit.
     _subs: Vec<Subscription>,
+    /// Lives as long as the current window.
+    window_subs: Vec<Subscription>,
 }
 
 impl RespawnApp {
-    pub fn new(boot: Boot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Builds the state and starts the service. No window yet: [`show_window`] opens one.
+    pub fn new(boot: Boot, cx: &mut Context<Self>) -> Self {
         let Boot { platform, store } = boot;
-        let settings = store.load_settings();
+        let mut settings = store.load_settings();
+        // The registry is the truth; the saved flag may be stale (entry removed by hand).
+        if cfg!(windows) {
+            settings.start_with_windows = respawn_win::autostart::is_enabled();
+        }
         let lang = settings
             .language
             .as_deref()
@@ -205,6 +302,97 @@ impl RespawnApp {
             ServiceConfig::default(),
         );
 
+        // Flush the service (restores audio) when the app quits by any route.
+        let subs = vec![cx.on_app_quit(|this, _| {
+            this.service.shutdown();
+            async {}
+        })];
+        let (cover_done_tx, cover_done) = mpsc::channel();
+
+        let mut this = RespawnApp {
+            lang,
+            page: Page::Library,
+            store,
+            platform,
+            service,
+            events,
+            library,
+            sessions,
+            stats,
+            filter: Filter {
+                source: settings.filter_source,
+                ..Default::default()
+            },
+            sort: settings.sort,
+            settings,
+            visible: Vec::new(),
+            selected: None,
+            covers: CoverCache::default(),
+            running: Vec::new(),
+            audio: AudioState::default(),
+            profiles,
+            active_profiles: Vec::new(),
+            editor: None,
+            detail_profile_open: false,
+            warnings: Vec::new(),
+            inputs: None,
+            window: None,
+            focus: cx.focus_handle(),
+            tray: None,
+            quitting: false,
+            fake_tray: cfg!(debug_assertions) && std::env::var_os("RESPAWN_DEBUG_TRAY").is_some(),
+            cover_dir: net_covers::cache_dir(),
+            cover_done_tx,
+            cover_done,
+            volume_drags: HashMap::new(),
+            toast: None,
+            last_clock_sec: 0,
+            grid_scroll: UniformListScrollHandle::new(),
+            page_scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            editor_scroll: ScrollHandle::new(),
+            demo_started: false,
+            _subs: subs,
+            window_subs: Vec::new(),
+        };
+        this.refresh_visible();
+        if this.settings.close_to_tray {
+            this.start_tray();
+        }
+
+        // One loop, alive as long as the app (not the window), drains the service and tray
+        // channels (std mpsc has no waker) and repaints the clock. Window work happens out here:
+        // a window cannot be opened from inside an update of the entity it shows.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PUMP).await;
+                let Ok(req) = this.update(cx, |s, cx| s.pump(cx)) else {
+                    break;
+                };
+                if req.close_window {
+                    let window = this.update(cx, |s, _| s.window).ok().flatten();
+                    if let Some(w) = window {
+                        cx.update(|cx| {
+                            let _ = w.update(cx, |_, window, _| window.remove_window());
+                        });
+                    }
+                }
+                if req.quit {
+                    let _ = this.update(cx, |s, cx| s.quit(cx));
+                } else if req.open
+                    && let Some(app) = this.upgrade()
+                {
+                    cx.update(|cx| show_window(&app, cx));
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    /// Wires a freshly opened window: text fields and their subscriptions.
+    pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang;
         let input = |window: &mut Window, cx: &mut Context<Self>, placeholder: String| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
@@ -258,68 +446,94 @@ impl RespawnApp {
                 }
             }),
         );
-        // Flush the service (restores audio) when the app quits.
-        subs.push(cx.on_app_quit(|this, _| {
-            this.service.shutdown();
-            async {}
-        }));
-
-        let mut this = RespawnApp {
-            lang,
-            page: Page::Library,
-            store,
-            platform,
-            service,
-            events,
-            library,
-            sessions,
-            stats,
-            filter: Filter {
-                source: settings.filter_source,
-                ..Default::default()
-            },
-            sort: settings.sort,
-            settings,
-            visible: Vec::new(),
-            selected: None,
-            covers: CoverCache::default(),
-            running: Vec::new(),
-            audio: AudioState::default(),
-            profiles,
-            active_profiles: Vec::new(),
-            editor: None,
-            detail_profile_open: false,
-            warnings: Vec::new(),
+        // A search typed before the window was closed still filters the grid.
+        let query = self.filter.query.clone();
+        search.update(cx, |s, cx| s.set_value(query, window, cx));
+        self.inputs = Some(Inputs {
             search,
-            name_input,
-            exe_input,
-            app_input,
-            steam_input,
-            focus: cx.focus_handle(),
-            toast: None,
-            last_clock_sec: 0,
-            grid_scroll: UniformListScrollHandle::new(),
-            page_scroll: ScrollHandle::new(),
-            detail_scroll: ScrollHandle::new(),
-            editor_scroll: ScrollHandle::new(),
-            _subs: subs,
-        };
-        this.refresh_visible();
-        this.sync_steam_input(window, cx);
+            name: name_input,
+            exe: exe_input,
+            app: app_input,
+            steam: steam_input,
+        });
+        self.window_subs = subs;
+        self.sync_steam_input(window, cx);
+        if !self.demo_started {
+            self.demo_started = true;
+            self.run_demo_script(window, cx);
+        }
+    }
 
-        // One loop drains the service channel (std mpsc has no waker) and repaints the clock.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(PUMP).await;
-                if this.update(cx, |s, cx| s.pump(cx)).is_err() {
-                    break;
-                }
+    // ---- window and tray -----------------------------------------------------------------
+
+    /// True when closing the window keeps the app (and the tray icon) alive.
+    fn hide_on_close(&self) -> bool {
+        self.has_tray() && self.settings.close_to_tray
+    }
+
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some() || self.fake_tray
+    }
+
+    /// Called for every closed window; ours decides between hiding and quitting.
+    pub fn on_window_closed(&mut self, id: WindowId, cx: &mut Context<Self>) {
+        if self.window.map(|w| w.window_id()) != Some(id) {
+            return;
+        }
+        self.window = None;
+        self.inputs = None;
+        self.window_subs.clear();
+        self.editor = None;
+        if !self.hide_on_close() {
+            self.quit(cx);
+        }
+    }
+
+    /// Flushes the service (audio goes back to how it was) and ends the process.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.service.shutdown();
+        if let Some((tray, _)) = &self.tray {
+            tray.send(TrayCommand::Remove);
+        }
+        cx.quit();
+    }
+
+    fn start_tray(&mut self) {
+        if self.tray.is_some() {
+            return;
+        }
+        match tray::spawn() {
+            Ok((handle, rx)) => {
+                self.tray = Some((handle, rx));
+                self.sync_tray_labels();
+                self.sync_tray_tooltip();
             }
-        })
-        .detach();
+            Err(e) => log::info!("no tray icon: {e}"),
+        }
+    }
 
-        this.run_demo_script(window, cx);
-        this
+    fn sync_tray_labels(&self) {
+        if let Some((tray, _)) = &self.tray {
+            tray.send(TrayCommand::SetLabels {
+                open: self.tr("tray.open"),
+                quit: self.tr("tray.quit"),
+            });
+        }
+    }
+
+    fn sync_tray_tooltip(&self) {
+        if let Some((tray, _)) = &self.tray {
+            let title = self
+                .running
+                .first()
+                .and_then(|(id, _)| self.library.get(id))
+                .map(|g| g.title.clone());
+            tray.send(TrayCommand::SetTooltip(tray::tooltip(title.as_deref())));
+        }
     }
 
     // ---- text ----------------------------------------------------------------------------
@@ -337,21 +551,24 @@ impl RespawnApp {
         self.settings.language = Some(lang.code().to_string());
         self.commit_settings();
         let tr = |k: &str| SharedString::from(t(lang, k).into_owned());
-        self.search.update(cx, |s, cx| {
-            s.set_placeholder(tr("search.placeholder"), window, cx)
-        });
-        self.name_input.update(cx, |s, cx| {
-            s.set_placeholder(tr("editor.name_placeholder"), window, cx)
-        });
-        self.exe_input.update(cx, |s, cx| {
-            s.set_placeholder(tr("editor.exe_placeholder"), window, cx)
-        });
-        self.app_input.update(cx, |s, cx| {
-            s.set_placeholder(tr("editor.add_app_placeholder"), window, cx)
-        });
-        self.steam_input.update(cx, |s, cx| {
-            s.set_placeholder(tr("settings.steam_auto"), window, cx)
-        });
+        if let Some(i) = self.inputs.clone() {
+            i.search.update(cx, |s, cx| {
+                s.set_placeholder(tr("search.placeholder"), window, cx)
+            });
+            i.name.update(cx, |s, cx| {
+                s.set_placeholder(tr("editor.name_placeholder"), window, cx)
+            });
+            i.exe.update(cx, |s, cx| {
+                s.set_placeholder(tr("editor.exe_placeholder"), window, cx)
+            });
+            i.app.update(cx, |s, cx| {
+                s.set_placeholder(tr("editor.add_app_placeholder"), window, cx)
+            });
+            i.steam.update(cx, |s, cx| {
+                s.set_placeholder(tr("settings.steam_auto"), window, cx)
+            });
+        }
+        self.sync_tray_labels();
         cx.notify();
     }
 
@@ -362,12 +579,28 @@ impl RespawnApp {
 
     // ---- service bridge ------------------------------------------------------------------
 
-    fn pump(&mut self, cx: &mut Context<Self>) {
+    fn pump(&mut self, cx: &mut Context<Self>) -> TrayRequests {
         let mut changed = false;
         while let Ok(ev) = self.events.try_recv() {
             self.handle_event(ev);
             changed = true;
         }
+        while let Ok(id) = self.cover_done.try_recv() {
+            // A cover landed on disk: forget the "no art" verdict so the card reloads.
+            self.covers.forget(&id);
+            changed = true;
+        }
+        self.flush_volumes();
+        let mut req = TrayRequests::default();
+        if let Some((_, rx)) = &self.tray {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    TrayEvent::Open => req.open = true,
+                    TrayEvent::Quit => req.quit = true,
+                }
+            }
+        }
+        self.debug_tray(&mut req);
         let now = now_secs();
         if !self.running.is_empty() && now != self.last_clock_sec {
             changed = true;
@@ -380,8 +613,30 @@ impl RespawnApp {
             self.toast = None;
             changed = true;
         }
-        if changed {
+        // No window means nothing to repaint; skip the notify so a hidden app stays idle.
+        if changed && self.window.is_some() {
             cx.notify();
+        }
+        req
+    }
+
+    /// Debug builds only: `RESPAWN_DEBUG_TRAY=1` pretends a tray exists (Mac has none) and
+    /// `<data dir>/debug-tray` with `open`, `close` or `quit` stands in for the tray menu and
+    /// the window's close button, to exercise the hide/show path without Windows.
+    fn debug_tray(&mut self, req: &mut TrayRequests) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let path = self.store.dir().join("debug-tray");
+        let Ok(cmd) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let _ = std::fs::remove_file(&path);
+        match cmd.trim() {
+            "open" => req.open = true,
+            "quit" => req.quit = true,
+            "close" => req.close_window = true,
+            _ => {}
         }
     }
 
@@ -400,9 +655,28 @@ impl RespawnApp {
                 self.refresh_visible();
                 self.service
                     .send(ServiceCommand::SetGames(self.library.games().to_vec()));
+                self.sync_tray_tooltip();
+                self.download_covers();
             }
-            ServiceEvent::Audio(state) => self.audio = state,
-            ServiceEvent::Running(running) => self.running = running,
+            ServiceEvent::Audio(mut state) => {
+                // Sliders being dragged keep the value under the finger.
+                for s in &mut state.sessions {
+                    if self.volume_drags.contains_key(&s.exe_name)
+                        && let Some(mine) = self
+                            .audio
+                            .sessions
+                            .iter()
+                            .find(|m| m.exe_name == s.exe_name)
+                    {
+                        s.volume = mine.volume;
+                    }
+                }
+                self.audio = state;
+            }
+            ServiceEvent::Running(running) => {
+                self.running = running;
+                self.sync_tray_tooltip();
+            }
             ServiceEvent::SessionRecorded(s) => {
                 self.sessions.push(s);
                 self.rebuild_stats();
@@ -434,24 +708,51 @@ impl RespawnApp {
 
     // ---- covers --------------------------------------------------------------------------
 
-    /// Starts decoding the local art of `game` once; draws the placeholder until it is ready.
-    pub fn cover(&mut self, game: &Game, cx: &mut Context<Self>) -> Lookup {
-        let Some(path) = game.cover.local.clone() else {
-            return Lookup::Missing;
+    /// Fetches missing cover art off the UI thread; each saved image is reported through
+    /// `cover_done`, and the next pump reloads that card.
+    fn download_covers(&self) {
+        let Some(dir) = self.cover_dir.clone() else {
+            return;
         };
-        if self.covers.begin_load(&game.id) {
-            let id = game.id.clone();
-            cx.spawn(async move |this, cx| {
-                let img = cx
-                    .background_executor()
-                    .spawn(async move { covers::load(&path) })
-                    .await;
-                let _ = this.update(cx, |s, cx| {
-                    s.covers.finish_load(id, img);
-                    cx.notify();
+        let games = self.library.games().to_vec();
+        let tx = self.cover_done_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("covers".into())
+            .spawn(move || {
+                net_covers::download_missing(&games, &dir, |id, _| {
+                    let _ = tx.send(id.clone());
                 });
-            })
-            .detach();
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start cover download: {e}");
+        }
+    }
+
+    /// Starts decoding the art of `game` once (its own file or a downloaded one); draws the
+    /// placeholder until it is ready or when there is none.
+    pub fn cover(&mut self, game: &Game, cx: &mut Context<Self>) -> Lookup {
+        if self.covers.begin_load(&game.id) {
+            let path = match &self.cover_dir {
+                Some(dir) => net_covers::resolve(game, dir),
+                None => game.cover.local.clone(),
+            };
+            match path {
+                None => self.covers.finish_load(game.id.clone(), None),
+                Some(path) => {
+                    let id = game.id.clone();
+                    cx.spawn(async move |this, cx| {
+                        let img = cx
+                            .background_executor()
+                            .spawn(async move { covers::load(&path) })
+                            .await;
+                        let _ = this.update(cx, |s, cx| {
+                            s.covers.finish_load(id, img);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
         }
         self.covers.lookup(&game.id)
     }
@@ -635,14 +936,27 @@ impl RespawnApp {
         self.commit_settings();
     }
 
+    /// Takes effect at once: the tray icon appears or goes away with the switch.
     pub fn set_close_to_tray(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.close_to_tray = on;
+        if on {
+            self.start_tray();
+        } else {
+            // Dropping the handle removes the icon and stops the tray thread.
+            self.tray = None;
+        }
         self.commit_settings();
         cx.notify();
     }
 
     pub fn set_start_with_windows(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.start_with_windows = on;
+        match respawn_win::autostart::set(on) {
+            Ok(()) => self.settings.start_with_windows = on,
+            Err(e) => {
+                log::warn!("cannot change autostart: {e}");
+                self.show_toast("toast.autostart_failed", cx);
+            }
+        }
         self.commit_settings();
         cx.notify();
     }
@@ -663,8 +977,9 @@ impl RespawnApp {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        self.steam_input
-            .update(cx, |s, cx| s.set_value(text, window, cx));
+        if let Some(i) = &self.inputs {
+            i.steam.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
     }
 
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
@@ -706,14 +1021,66 @@ impl RespawnApp {
         });
     }
 
+    /// Slider moved: show it now, send to the service at most every `VOLUME_EVERY`.
     pub fn set_session_volume(&mut self, exe: &str, volume: f32) {
         let v = volume.clamp(0.0, 1.0);
         for s in self.audio.sessions.iter_mut().filter(|s| s.exe_name == exe) {
             s.volume = v;
         }
-        self.service.send(ServiceCommand::SetAppVolume {
-            exe_name: exe.to_string(),
-            volume: v,
+        let now = Instant::now();
+        let drag = self
+            .volume_drags
+            .entry(exe.to_string())
+            .or_insert_with(|| VolumeDrag {
+                last_sent: now - VOLUME_EVERY,
+                pending: None,
+                released: None,
+            });
+        drag.released = None;
+        if now.duration_since(drag.last_sent) >= VOLUME_EVERY {
+            drag.last_sent = now;
+            drag.pending = None;
+            self.service.send(ServiceCommand::SetAppVolume {
+                exe_name: exe.to_string(),
+                volume: v,
+            });
+        } else {
+            drag.pending = Some(v);
+        }
+    }
+
+    /// Slider released: the last value always goes out.
+    pub fn finish_session_volume(&mut self, exe: &str) {
+        if let Some(drag) = self.volume_drags.get_mut(exe) {
+            if let Some(v) = drag.pending.take() {
+                self.service.send(ServiceCommand::SetAppVolume {
+                    exe_name: exe.to_string(),
+                    volume: v,
+                });
+            }
+            drag.last_sent = Instant::now();
+            drag.released = Some(Instant::now());
+        }
+    }
+
+    /// Sends values held back by the throttle and forgets drags released a while ago.
+    fn flush_volumes(&mut self) {
+        let now = Instant::now();
+        for (exe, drag) in &mut self.volume_drags {
+            if let Some(v) = drag.pending
+                && now.duration_since(drag.last_sent) >= VOLUME_EVERY
+            {
+                drag.pending = None;
+                drag.last_sent = now;
+                self.service.send(ServiceCommand::SetAppVolume {
+                    exe_name: exe.clone(),
+                    volume: v,
+                });
+            }
+        }
+        self.volume_drags.retain(|_, d| {
+            d.released
+                .is_none_or(|at| now.duration_since(at) < VOLUME_HOLD)
         });
     }
 
@@ -826,12 +1193,11 @@ impl RespawnApp {
             Trigger::Exe(e) => e.clone(),
             Trigger::Game(_) => String::new(),
         };
-        self.name_input
-            .update(cx, |s, cx| s.set_value(p.name, window, cx));
-        self.exe_input
-            .update(cx, |s, cx| s.set_value(exe, window, cx));
-        self.app_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(i) = &self.inputs {
+            i.name.update(cx, |s, cx| s.set_value(p.name, window, cx));
+            i.exe.update(cx, |s, cx| s.set_value(exe, window, cx));
+            i.app.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         cx.notify();
     }
 
@@ -858,7 +1224,11 @@ impl RespawnApp {
     /// Switches the trigger kind in the editor; a game trigger needs a game, so the exe kind
     /// keeps whatever is typed.
     pub fn set_trigger_kind_exe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.exe_input.read(cx).value().trim().to_lowercase();
+        let typed = self
+            .inputs
+            .as_ref()
+            .map(|i| i.exe.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default();
         self.edit_profile(cx, |p| p.trigger = Trigger::Exe(typed));
         self.sync_profile_meta();
         let _ = window;

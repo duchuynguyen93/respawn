@@ -48,13 +48,16 @@ impl RespawnApp {
             .bg(theme::color(theme::SURFACE_2))
             .child(icon("search", 14., theme::color(theme::TEXT_3)))
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .cleanable(true),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .children(self.inputs.as_ref().map(|i| {
+                        Input::new(&i.search)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .cleanable(true)
+                    })),
             )
             .child(
                 div()
@@ -369,8 +372,10 @@ impl Render for RespawnApp {
             .track_focus(&self.focus)
             .key_context("Respawn")
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                let handle = this.search.read(cx).focus_handle(cx);
-                window.focus(&handle, cx);
+                if let Some(i) = &this.inputs {
+                    let handle = i.search.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
             }))
             .child(self.title_bar(cx))
             .child(

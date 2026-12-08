@@ -34,11 +34,23 @@ fn load_fonts(cx: &mut App) {
 }
 
 fn main() {
+    // First, before any window or service: one Respawn per user. A second launch has already
+    // asked the first to show itself, so it just ends.
+    let _instance = match respawn_win::single_instance::acquire() {
+        respawn_win::single_instance::Instance::First(guard) => guard,
+        respawn_win::single_instance::Instance::AlreadyRunning => return,
+    };
+    respawn_win::set_dpi_awareness();
+    let minimized = std::env::args().any(|a| a == "--minimized");
+
     let boot = app::Boot::new();
     logging::init(&boot.store);
 
     gpui_kit::application()
         .with_assets(assets::Assets)
+        // Closing the window must not end the app by itself: with the tray on it only hides.
+        // `RespawnApp::on_window_closed` decides.
+        .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
             load_fonts(cx);
@@ -49,33 +61,19 @@ fn main() {
                 "ctrl-k"
             };
             cx.bind_keys([KeyBinding::new(focus_search, ui::FocusSearch, None)]);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
+
+            let app = cx.new(|cx| app::RespawnApp::new(boot, cx));
+            let for_close = app.clone();
+            cx.on_window_closed(move |cx, id| {
+                for_close.update(cx, |a, cx| a.on_window_closed(id, cx));
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // The title bar draws itself (see `ui`); traffic lights stay on macOS.
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Respawn".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.), px(14.))),
-                }),
-                window_min_size: Some(size(px(1100.), px(720.))),
-                ..component::TitleBar::window_options()
-            };
-            let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::RespawnApp::new(boot, window, cx))
-            });
-            if let Err(e) = opened {
-                log::error!("cannot open window: {e}");
-                cx.quit();
+            // `--minimized` (autostart) stays in the tray; with no tray icon there is no way back,
+            // so the window opens anyway.
+            if minimized && app.read(cx).has_tray() {
                 return;
             }
-            cx.activate(true);
+            app::show_window(&app, cx);
         });
 }

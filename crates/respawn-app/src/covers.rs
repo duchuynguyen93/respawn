@@ -71,6 +71,15 @@ impl CoverCache {
         }
     }
 
+    /// Forgets what is known about one game (its art just appeared on disk).
+    pub fn forget(&mut self, id: &GameId) {
+        if self.entries.remove(id).is_some()
+            && let Some(i) = self.order.iter().position(|k| k == id)
+        {
+            self.order.remove(i);
+        }
+    }
+
     /// Forgets everything (the art path of a game may have changed after a rescan).
     pub fn clear(&mut self) {
         self.entries.clear();
