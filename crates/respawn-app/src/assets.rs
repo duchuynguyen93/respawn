@@ -42,6 +42,7 @@ icons!(
     "monitor-speaker",
     "clock",
     "trash",
+    "zap",
 );
 
 pub struct Assets;

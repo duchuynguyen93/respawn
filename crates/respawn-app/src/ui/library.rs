@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use respawn_core::{Game, GameId, Sort, Source, format_duration};
+use respawn_core::{Game, GameId, GameModeOverride, Sort, Source, format_duration};
 
 use super::PANEL_W;
 use super::widgets::{
@@ -202,7 +202,20 @@ impl RespawnApp {
             .child(overline(
                 &self.trf("library.overline", &[("n", &total.to_string())]),
             ))
-            .child(sorter);
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        pill_button("add-game", Some("plus"), &self.tr("library.add"))
+                            .h(px(32.))
+                            .rounded_full()
+                            .on_click(cx.listener(|this, _, _, cx| this.add_game(cx))),
+                    )
+                    .child(sorter),
+            );
 
         let current = self.settings.filter_source;
         let fav_only = self.filter.favorites_only;
@@ -217,9 +230,16 @@ impl RespawnApp {
             )
             .into_any_element(),
         ];
-        for (i, source) in [Source::Steam, Source::Epic, Source::Gog]
-            .into_iter()
-            .enumerate()
+        for (i, source) in [
+            Source::Steam,
+            Source::Epic,
+            Source::Gog,
+            Source::Ubisoft,
+            Source::Battlenet,
+            Source::Manual,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let n = self.library.count(Some(source));
             if n == 0 {
@@ -615,6 +635,50 @@ impl RespawnApp {
             .when(open, |d| d.child(list))
     }
 
+    fn game_mode_chooser(&self, id: &GameId, cx: &mut Context<Self>) -> Div {
+        let current = self.library.meta(id).game_mode;
+        let seg = |choice: GameModeOverride, key: &str, cx: &mut Context<Self>| {
+            let id = id.clone();
+            Segment {
+                label: self.tr(key).into(),
+                selected: current == choice,
+                on_click: Box::new(
+                    cx.listener(move |this, _, _, cx| this.set_game_override(&id, choice, cx)),
+                ),
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(overline(&self.tr("detail.gamemode")))
+            .child(segmented(
+                "detail-gm",
+                vec![
+                    seg(GameModeOverride::Default, "detail.gm_default", cx),
+                    seg(GameModeOverride::On, "detail.gm_on", cx),
+                    seg(GameModeOverride::Off, "detail.gm_off", cx),
+                ],
+                32.,
+                true,
+            ))
+    }
+
+    fn rename_section(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(overline(&self.tr("detail.name")))
+            .child(self.field(self.inputs.as_ref().map(|i| &i.rename)))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::color(theme::TEXT_3))
+                    .child(self.tr("detail.rename_hint")),
+            )
+    }
+
     pub(super) fn detail_panel(&mut self, id: &GameId, cx: &mut Context<Self>) -> Option<Div> {
         let game = self.library.get(id)?.clone();
         let title = self.library.display_title(&game).to_string();
@@ -685,6 +749,35 @@ impl RespawnApp {
             .flex_1()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_hidden(&hide_id, cx)));
 
+        let confirm = self.confirm_remove;
+        let remove = div()
+            .id("remove-game")
+            .h(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::color(theme::DANGER))
+            .border_1()
+            .border_color(theme::color(if confirm {
+                theme::DANGER
+            } else {
+                theme::BORDER
+            }))
+            .hover(|s| s.bg(theme::color(theme::SURFACE_2)))
+            .on_click(cx.listener(|this, _, _, cx| this.request_remove(cx)))
+            .child(icon("trash", 14., theme::color(theme::DANGER)))
+            .child(self.tr(if confirm {
+                "detail.remove_confirm"
+            } else {
+                "detail.remove"
+            }));
+
         let body = div()
             .id("detail-body")
             .track_scroll(&self.detail_scroll)
@@ -743,7 +836,10 @@ impl RespawnApp {
             )
             .child(self.day_chart(id))
             .child(self.profile_chooser(id, cx))
-            .child(div().flex().flex_row().gap(px(8.)).child(fav).child(hide));
+            .child(self.game_mode_chooser(id, cx))
+            .child(div().flex().flex_row().gap(px(8.)).child(fav).child(hide))
+            .child(self.rename_section())
+            .when(game.source == Source::Manual, |d| d.child(remove));
 
         Some(
             div()

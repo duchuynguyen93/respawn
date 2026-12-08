@@ -9,10 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
+use respawn_core::gamemode::norm_exe;
 use respawn_core::{
-    AppVolume, AudioProfile, AudioState, Filter, Flow, Game, GameId, Library, Platform, PlayStats,
-    Service, ServiceCommand, ServiceConfig, ServiceEvent, ServiceHandle, Session, Settings, Sort,
-    Source, Store, Trigger, covers as net_covers,
+    AppVolume, AudioProfile, AudioState, Filter, Flow, Game, GameId, GameModeConfig,
+    GameModeOverride, HdrChoice, Library, Platform, PlayStats, ScanOutcome, Service,
+    ServiceCommand, ServiceConfig, ServiceEvent, ServiceHandle, Session, Settings, Sort, Source,
+    Store, SysState, Trigger, blocked_reason, covers as net_covers, manual_game_from_exe,
 };
 #[cfg(not(windows))]
 use respawn_core::{MockPlatform, mock_sessions};
@@ -36,7 +38,23 @@ pub const HS80_PROFILE: &str = "hs80-game";
 pub enum Page {
     Library,
     Audio,
+    GameMode,
     Settings,
+}
+
+/// Which inline list of the Game Mode page is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GmList {
+    Power,
+    CloseApp,
+    ThrottleApp,
+}
+
+/// The two app lists of the Game Mode page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppList {
+    Close,
+    Throttle,
 }
 
 /// Which inline list of the profile editor is open.
@@ -183,6 +201,18 @@ pub fn show_window(app: &Entity<RespawnApp>, cx: &mut App) {
     }
 }
 
+/// i18n key for a [`blocked_reason`] text (the core returns English).
+fn block_key(reason: &str) -> &'static str {
+    match reason {
+        "Windows system process" => "gm.blocked.system",
+        "Respawn itself" => "gm.blocked.respawn",
+        "Game launcher" => "gm.blocked.launcher",
+        "Anti-cheat service" => "gm.blocked.anticheat",
+        "Graphics driver software" => "gm.blocked.gpu",
+        _ => "gm.blocked.other",
+    }
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -198,6 +228,9 @@ pub struct Inputs {
     pub exe: Entity<InputState>,
     pub app: Entity<InputState>,
     pub steam: Entity<InputState>,
+    pub gm_close: Entity<InputState>,
+    pub gm_throttle: Entity<InputState>,
+    pub rename: Entity<InputState>,
 }
 
 /// A mixer slider being moved: the last value that went to the service, and the one waiting.
@@ -246,6 +279,19 @@ pub struct RespawnApp {
     pub detail_profile_open: bool,
     pub warnings: Vec<String>,
 
+    /// Last scan results; the library is always `scans` + `manual_games`.
+    scans: Vec<ScanOutcome>,
+    pub manual_games: Vec<Game>,
+    pub game_mode: GameModeConfig,
+    pub gm_active: bool,
+    pub gm_manual: bool,
+    /// Power plans, displays and open apps as the service last reported them.
+    pub sys: SysState,
+    pub gm_open: Option<GmList>,
+    /// Game whose title is currently in the rename field.
+    rename_synced: Option<GameId>,
+    pub confirm_remove: bool,
+
     /// `Some` while a window is open.
     pub inputs: Option<Inputs>,
     window: Option<AnyWindowHandle>,
@@ -289,8 +335,11 @@ impl RespawnApp {
             .and_then(Lang::from_code)
             .unwrap_or_else(Lang::detect);
 
+        let scans = store.load_library_cache();
+        let manual_games = store.load_manual_games();
+        let game_mode = store.load_game_mode();
         let mut library = Library::new();
-        library.merge(store.load_library_cache(), Vec::new());
+        library.merge(scans.clone(), manual_games.clone());
         library.set_meta_map(store.load_meta());
         let sessions = store.load_sessions();
         let stats = PlayStats::from_sessions(&sessions).with_utc_offset(platform.utc_offset_secs());
@@ -335,6 +384,15 @@ impl RespawnApp {
             editor: None,
             detail_profile_open: false,
             warnings: Vec::new(),
+            scans,
+            manual_games,
+            game_mode,
+            gm_active: false,
+            gm_manual: false,
+            sys: SysState::default(),
+            gm_open: None,
+            rename_synced: None,
+            confirm_remove: false,
             inputs: None,
             window: None,
             focus: cx.focus_handle(),
@@ -402,6 +460,9 @@ impl RespawnApp {
         let exe_input = input(window, cx, tr("editor.exe_placeholder"));
         let app_input = input(window, cx, tr("editor.add_app_placeholder"));
         let steam_input = input(window, cx, tr("settings.steam_auto"));
+        let gm_close_input = input(window, cx, tr("gm.type_exe"));
+        let gm_throttle_input = input(window, cx, tr("gm.type_exe"));
+        let rename_input = input(window, cx, tr("detail.rename_placeholder"));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&search, |this, state, ev: &InputEvent, cx| {
@@ -446,6 +507,38 @@ impl RespawnApp {
                 }
             }),
         );
+        subs.push(cx.subscribe_in(
+            &gm_close_input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let text = state.read(cx).value().to_string();
+                    if this.add_gm_app(AppList::Close, &text, cx) {
+                        state.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &gm_throttle_input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let text = state.read(cx).value().to_string();
+                    if this.add_gm_app(AppList::Throttle, &text, cx) {
+                        state.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+            },
+        ));
+        subs.push(
+            cx.subscribe(&rename_input, |this, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let text = state.read(cx).value().to_string();
+                    this.rename_selected(&text, cx);
+                }
+            }),
+        );
         // A search typed before the window was closed still filters the grid.
         let query = self.filter.query.clone();
         search.update(cx, |s, cx| s.set_value(query, window, cx));
@@ -455,7 +548,11 @@ impl RespawnApp {
             exe: exe_input,
             app: app_input,
             steam: steam_input,
+            gm_close: gm_close_input,
+            gm_throttle: gm_throttle_input,
+            rename: rename_input,
         });
+        self.rename_synced = None;
         self.window_subs = subs;
         self.sync_steam_input(window, cx);
         if !self.demo_started {
@@ -484,6 +581,7 @@ impl RespawnApp {
         self.inputs = None;
         self.window_subs.clear();
         self.editor = None;
+        self.gm_open = None;
         if !self.hide_on_close() {
             self.quit(cx);
         }
@@ -567,6 +665,12 @@ impl RespawnApp {
             i.steam.update(cx, |s, cx| {
                 s.set_placeholder(tr("settings.steam_auto"), window, cx)
             });
+            for input in [&i.gm_close, &i.gm_throttle] {
+                input.update(cx, |s, cx| s.set_placeholder(tr("gm.type_exe"), window, cx));
+            }
+            i.rename.update(cx, |s, cx| {
+                s.set_placeholder(tr("detail.rename_placeholder"), window, cx)
+            });
         }
         self.sync_tray_labels();
         cx.notify();
@@ -643,18 +747,8 @@ impl RespawnApp {
     fn handle_event(&mut self, ev: ServiceEvent) {
         match ev {
             ServiceEvent::Library(scans) => {
-                let manual: Vec<Game> = self
-                    .library
-                    .games()
-                    .iter()
-                    .filter(|g| g.source == Source::Manual)
-                    .cloned()
-                    .collect();
-                self.library.merge(scans, manual);
-                self.covers.clear();
-                self.refresh_visible();
-                self.service
-                    .send(ServiceCommand::SetGames(self.library.games().to_vec()));
+                self.scans = scans;
+                self.rebuild_library();
                 self.sync_tray_tooltip();
                 self.download_covers();
             }
@@ -683,14 +777,34 @@ impl RespawnApp {
                 self.refresh_visible();
             }
             ServiceEvent::ProfileActive(ids) => self.active_profiles = ids,
-            // Game Mode UI comes with the next step.
-            ServiceEvent::GameMode { .. } | ServiceEvent::System(_) => {}
+            ServiceEvent::GameMode { active, manual } => {
+                self.gm_active = active;
+                self.gm_manual = active && manual;
+            }
+            ServiceEvent::System(state) => self.sys = state,
             ServiceEvent::Warning(w) => {
                 self.warnings.push(w);
                 let extra = self.warnings.len().saturating_sub(WARNINGS_KEPT);
                 self.warnings.drain(..extra);
             }
         }
+    }
+
+    /// Merges the last scans with the manual games, tells the service, and repaints the grid.
+    fn rebuild_library(&mut self) {
+        self.library
+            .merge(self.scans.clone(), self.manual_games.clone());
+        // A source filter whose last game is gone would leave an empty grid and no chip to undo it.
+        if let Some(s) = self.settings.filter_source
+            && self.library.count(Some(s)) == 0
+        {
+            self.settings.filter_source = None;
+            self.commit_settings();
+        }
+        self.covers.clear();
+        self.refresh_visible();
+        self.service
+            .send(ServiceCommand::SetGames(self.library.games().to_vec()));
     }
 
     fn rebuild_stats(&mut self) {
@@ -763,12 +877,17 @@ impl RespawnApp {
 
     pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.gm_open = None;
+        if page == Page::GameMode {
+            self.service.send(ServiceCommand::RefreshSystem);
+        }
         cx.notify();
     }
 
     pub fn select_game(&mut self, id: Option<GameId>, cx: &mut Context<Self>) {
         self.selected = id;
         self.detail_profile_open = false;
+        self.confirm_remove = false;
         cx.notify();
     }
 
@@ -915,6 +1034,231 @@ impl RespawnApp {
         if let Err(e) = self.store.save_meta(self.library.meta_map()) {
             log::warn!("cannot save library meta: {e}");
         }
+        // The service reads `game_mode` of each game from here.
+        self.service
+            .send(ServiceCommand::SetMeta(self.library.meta_map().clone()));
+    }
+
+    pub fn set_game_override(
+        &mut self,
+        id: &GameId,
+        choice: GameModeOverride,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.meta_mut(id).game_mode = choice;
+        self.commit_meta();
+        cx.notify();
+    }
+
+    /// Renames in the library; blank text goes back to the scanned title.
+    pub fn rename_selected(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let text = text.trim();
+        self.library.meta_mut(&id).custom_title = (!text.is_empty()).then(|| text.to_string());
+        self.commit_meta();
+        self.refresh_visible();
+        // Show the title that is really in effect (blank: the scanned one).
+        self.rename_synced = None;
+        cx.notify();
+    }
+
+    /// Keeps the rename field in line with the selected game. Called while rendering, so the
+    /// field itself is updated after the frame.
+    pub fn sync_rename_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_synced == self.selected {
+            return;
+        }
+        self.rename_synced = self.selected.clone();
+        let Some(i) = &self.inputs else {
+            return;
+        };
+        let value = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.library.get(id))
+            .map(|g| self.library.display_title(g).to_string())
+            .unwrap_or_default();
+        let field = i.rename.clone();
+        window.defer(cx, move |window, cx| {
+            field.update(cx, |s, cx| s.set_value(value, window, cx));
+        });
+    }
+
+    // ---- manual games --------------------------------------------------------------------
+
+    /// Opens the system file picker and adds the chosen exe.
+    pub fn add_game(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr("library.add_prompt").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if let Some(path) = paths.into_iter().next() {
+                let _ = this.update(cx, |s, cx| s.add_manual_game(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub fn add_manual_game(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let is_exe = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            self.show_toast("toast.not_exe", cx);
+            return;
+        }
+        let game = manual_game_from_exe(&path, respawn_win::file_description(&path));
+        let id = game.id.clone();
+        if self.library.get(&id).is_none() {
+            self.manual_games.push(game);
+            if let Err(e) = self.store.save_manual_games(&self.manual_games) {
+                log::warn!("cannot save manual games: {e}");
+            }
+            self.rebuild_library();
+        } else if self.library.meta(&id).hidden {
+            self.library.meta_mut(&id).hidden = false;
+            self.commit_meta();
+            self.refresh_visible();
+        }
+        self.page = Page::Library;
+        self.select_game(Some(id), cx);
+    }
+
+    /// Two clicks: the first arms the button, the second removes the game.
+    pub fn request_remove(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        if !self.manual_games.iter().any(|g| g.id == id) {
+            return;
+        }
+        if !self.confirm_remove {
+            self.confirm_remove = true;
+            cx.notify();
+            return;
+        }
+        self.manual_games.retain(|g| g.id != id);
+        if let Err(e) = self.store.save_manual_games(&self.manual_games) {
+            log::warn!("cannot save manual games: {e}");
+        }
+        *self.library.meta_mut(&id) = Default::default();
+        self.commit_meta();
+        self.rebuild_library();
+        self.select_game(None, cx);
+    }
+
+    // ---- game mode -----------------------------------------------------------------------
+
+    pub fn edit_game_mode(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut GameModeConfig)) {
+        f(&mut self.game_mode);
+        if let Err(e) = self.store.save_game_mode(&self.game_mode) {
+            log::warn!("cannot save game mode: {e}");
+        }
+        self.service
+            .send(ServiceCommand::SetGameMode(self.game_mode.clone()));
+        cx.notify();
+    }
+
+    pub fn set_gm_open(&mut self, list: GmList, cx: &mut Context<Self>) {
+        self.gm_open = if self.gm_open == Some(list) {
+            None
+        } else {
+            Some(list)
+        };
+        cx.notify();
+    }
+
+    pub fn set_power_plan(&mut self, guid: Option<String>, cx: &mut Context<Self>) {
+        self.gm_open = None;
+        self.edit_game_mode(cx, |c| c.power_plan = guid);
+    }
+
+    pub fn set_hdr(&mut self, hdr: HdrChoice, cx: &mut Context<Self>) {
+        self.edit_game_mode(cx, |c| c.hdr = hdr);
+    }
+
+    /// Toggles one display for HDR. An empty list means "every display that supports it".
+    pub fn toggle_hdr_display(&mut self, id: &str, cx: &mut Context<Self>) {
+        let supported: Vec<String> = self
+            .sys
+            .displays
+            .iter()
+            .filter(|d| d.hdr_supported)
+            .map(|d| d.id.clone())
+            .collect();
+        let mut chosen: Vec<String> = if self.game_mode.hdr_displays.is_empty() {
+            supported.clone()
+        } else {
+            self.game_mode.hdr_displays.clone()
+        };
+        if let Some(pos) = chosen.iter().position(|d| d == id) {
+            // The last one stays: an empty list would mean "all".
+            if chosen.len() > 1 {
+                chosen.remove(pos);
+            }
+        } else {
+            chosen.push(id.to_string());
+        }
+        if supported.iter().all(|d| chosen.contains(d)) {
+            chosen.clear();
+        }
+        self.edit_game_mode(cx, |c| c.hdr_displays = chosen);
+    }
+
+    pub fn game_mode_try(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.service.send(ServiceCommand::GameModeTry(on));
+        cx.notify();
+    }
+
+    fn app_list_mut(c: &mut GameModeConfig, list: AppList) -> &mut Vec<String> {
+        match list {
+            AppList::Close => &mut c.close_apps,
+            AppList::Throttle => &mut c.throttle_apps,
+        }
+    }
+
+    /// Adds an app to one of the lists; protected programs are refused with a toast.
+    /// True when the app is in the list afterwards.
+    pub fn add_gm_app(&mut self, list: AppList, exe: &str, cx: &mut Context<Self>) -> bool {
+        let mut exe = exe.trim().to_lowercase();
+        if exe.is_empty() {
+            return false;
+        }
+        if let Some(reason) = blocked_reason(&exe) {
+            self.show_toast(block_key(reason), cx);
+            return false;
+        }
+        if !exe.ends_with(".exe") {
+            exe.push_str(".exe");
+        }
+        self.gm_open = None;
+        let have = match list {
+            AppList::Close => &self.game_mode.close_apps,
+            AppList::Throttle => &self.game_mode.throttle_apps,
+        };
+        if have.iter().any(|x| norm_exe(x) == norm_exe(&exe)) {
+            cx.notify();
+            return true;
+        }
+        self.edit_game_mode(cx, |c| Self::app_list_mut(c, list).push(exe));
+        true
+    }
+
+    pub fn remove_gm_app(&mut self, list: AppList, index: usize, cx: &mut Context<Self>) {
+        self.edit_game_mode(cx, |c| {
+            let v = Self::app_list_mut(c, list);
+            if index < v.len() {
+                v.remove(index);
+            }
+        });
     }
 
     // ---- settings ------------------------------------------------------------------------
@@ -1295,7 +1639,8 @@ impl RespawnApp {
     // ---- demo ----------------------------------------------------------------------------
 
     /// Debug-only scripted steps for automatic screenshots, e.g.
-    /// `RESPAWN_DEMO="page:audio,edit:0"`. Steps: `page:audio|settings|library`, `select:N` and
+    /// `RESPAWN_DEMO="page:audio,edit:0"`. Steps: `page:audio|gamemode|settings|library`, `try:1|0`,
+    /// `gm:enable|hdr|power|close|throttle|pickpower|pickclose`, `detailgm`, `select:N` and
     /// `launch:N` (N indexes the visible grid), `lang:vi`, `edit:N` (profile N), `fav:N`.
     fn run_demo_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(script) = std::env::var("RESPAWN_DEMO")
@@ -1317,6 +1662,7 @@ impl RespawnApp {
                     match name {
                         "page" => match arg {
                             "audio" => this.set_page(Page::Audio, cx),
+                            "gamemode" => this.set_page(Page::GameMode, cx),
                             "settings" => this.set_page(Page::Settings, cx),
                             _ => this.set_page(Page::Library, cx),
                         },
@@ -1329,6 +1675,42 @@ impl RespawnApp {
                             if let Some(id) = nth.and_then(|n| this.visible.get(n).cloned()) {
                                 this.open_game(id.clone(), cx);
                                 this.launch(id, cx);
+                            }
+                        }
+                        "try" => this.game_mode_try(arg != "0", cx),
+                        "gm" => {
+                            // gm:enable|power|hdr|close|throttle|pickpower|pickclose
+                            let apply = |c: &mut GameModeConfig| match arg {
+                                "enable" => c.enabled = true,
+                                "hdr" => c.hdr = HdrChoice::On,
+                                "power" => {
+                                    c.power_plan =
+                                        Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into())
+                                }
+                                "close" => {
+                                    c.close_apps = vec!["chrome.exe".into(), "discord.exe".into()]
+                                }
+                                "throttle" => c.throttle_apps = vec!["onedrive.exe".into()],
+                                _ => {}
+                            };
+                            this.edit_game_mode(cx, apply);
+                            match arg {
+                                "pickpower" => this.set_gm_open(GmList::Power, cx),
+                                "pickclose" => this.set_gm_open(GmList::CloseApp, cx),
+                                _ => {}
+                            }
+                        }
+                        "addgame" => this.add_manual_game(
+                            PathBuf::from(r"C:\Games\Hollow Fields\Win64\game.exe"),
+                            cx,
+                        ),
+                        "detailscroll" => {
+                            this.detail_scroll.scroll_to_bottom();
+                            cx.notify();
+                        }
+                        "detailgm" => {
+                            if let Some(id) = this.selected.clone() {
+                                this.set_game_override(&id, GameModeOverride::On, cx);
                             }
                         }
                         "lang" => {

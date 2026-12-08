@@ -31,7 +31,7 @@ fn percent(v: f32) -> String {
 }
 
 impl RespawnApp {
-    fn app_label(&self, exe: &str) -> String {
+    pub(super) fn app_label(&self, exe: &str) -> String {
         self.audio
             .sessions
             .iter()
@@ -419,7 +419,7 @@ impl RespawnApp {
     }
 
     /// A button that opens an inline list of choices; `options` are `(label, selected, handler)`.
-    fn picker(
+    pub(super) fn picker(
         &self,
         id: &'static str,
         current: String,
@@ -497,7 +497,10 @@ impl RespawnApp {
             .when(open, |d| d.child(list))
     }
 
-    fn field(&self, input: Option<&Entity<gpui_kit::component::input::InputState>>) -> Div {
+    pub(super) fn field(
+        &self,
+        input: Option<&Entity<gpui_kit::component::input::InputState>>,
+    ) -> Div {
         div()
             .h(px(40.))
             .px(px(12.))

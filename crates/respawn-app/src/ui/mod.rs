@@ -1,6 +1,7 @@
 //! Window chrome (title bar, rail, banner, toast) and the page switch.
 
 mod audio;
+mod gamemode;
 mod library;
 mod settings;
 pub mod widgets;
@@ -107,8 +108,34 @@ impl RespawnApp {
                     .justify_end()
                     .items_center()
                     .pr(px(12.))
+                    .gap(px(8.))
+                    .children(self.game_mode_tag())
                     .child(self.playing_banner(cx)),
             )
+    }
+
+    /// "Game Mode" pill with a live dot, while Game Mode is on (by a game or by "Try now").
+    fn game_mode_tag(&self) -> Option<Div> {
+        self.gm_active.then(|| {
+            div()
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .rounded_full()
+                .bg(theme::color(theme::SURFACE_2))
+                .child(live_dot(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::color(theme::TEXT))
+                        .child(self.tr("nav.gamemode")),
+                )
+        })
     }
 
     fn playing_banner(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -295,6 +322,7 @@ impl RespawnApp {
             .bg(theme::color(theme::RAIL))
             .child(self.nav_item(Page::Library, "library-big", "nav.library", cx))
             .child(self.nav_item(Page::Audio, "volume-2", "nav.audio", cx))
+            .child(self.nav_item(Page::GameMode, "zap", "nav.gamemode", cx))
             .child(self.nav_item(Page::Settings, "settings", "nav.settings", cx))
             .child(
                 div()
@@ -341,6 +369,7 @@ impl RespawnApp {
 impl Render for RespawnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_w = f32::from(window.viewport_size().width);
+        self.sync_rename_input(window, cx);
         let (content, panel): (AnyElement, Option<AnyElement>) = match self.page {
             Page::Library => {
                 let panel = self
@@ -357,6 +386,7 @@ impl Render for RespawnApp {
                 self.audio_page(cx).into_any_element(),
                 self.editor_panel(cx).map(IntoElement::into_any_element),
             ),
+            Page::GameMode => (self.game_mode_page(cx).into_any_element(), None),
             Page::Settings => (self.settings_page(cx).into_any_element(), None),
         };
         div()

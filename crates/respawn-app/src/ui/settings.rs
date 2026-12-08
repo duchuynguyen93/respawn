@@ -19,7 +19,12 @@ const IS_WINDOWS: bool = cfg!(windows);
 
 impl RespawnApp {
     /// Label (with optional note underneath) on the left, control on the right.
-    fn setting_row(&self, label: &str, note: Option<String>, control: impl IntoElement) -> Div {
+    pub(super) fn setting_row(
+        &self,
+        label: &str,
+        note: Option<String>,
+        control: impl IntoElement,
+    ) -> Div {
         div()
             .min_h(px(60.))
             .px(px(20.))
@@ -54,7 +59,7 @@ impl RespawnApp {
             .child(div().flex_none().child(control))
     }
 
-    fn hairline(&self) -> Div {
+    pub(super) fn hairline(&self) -> Div {
         div().mx(px(20.)).h(px(1.)).bg(theme::color(theme::BORDER))
     }
 
