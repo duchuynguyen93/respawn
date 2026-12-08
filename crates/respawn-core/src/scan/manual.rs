@@ -18,6 +18,13 @@ const GENERIC_EXE_NAMES: &[&str] = &[
     "win64-shipping",
 ];
 
+/// Folder names (lowercase) under a game's own folder that say nothing about the game:
+/// `Foo\Binaries\Win64\game.exe` should be titled "Foo".
+const GENERIC_DIR_NAMES: &[&str] = &["win64", "win32", "x64", "x86", "bin", "binaries", "release"];
+
+/// Unreal Engine exes are named `<Project>-Win64-Shipping.exe`.
+const SHIPPING_SUFFIX: &str = "-win64-shipping";
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
@@ -73,10 +80,26 @@ pub fn manual_game_from_exe(path: &Path, file_description: Option<String>) -> Ga
         .map(str::to_string)
         .or_else(|| {
             let generic = GENERIC_EXE_NAMES.contains(&stem.to_lowercase().as_str());
-            let folder = parent
-                .map(|p| split_parent(p).1)
-                .filter(|f| generic && !f.is_empty() && !f.ends_with(':'));
-            folder.map(str::to_string)
+            if !generic {
+                let lower = stem.to_lowercase();
+                return lower
+                    .strip_suffix(SHIPPING_SUFFIX)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| stem[..p.len()].to_string());
+            }
+            // Climb past folders like `Binaries\Win64` to the game's own folder.
+            let mut dir = parent;
+            while let Some(d) = dir {
+                let (up, name) = split_parent(d);
+                if name.is_empty() || name.ends_with(':') {
+                    return None;
+                }
+                if !GENERIC_DIR_NAMES.contains(&name.to_lowercase().as_str()) {
+                    return Some(name.to_string());
+                }
+                dir = up;
+            }
+            None
         })
         .unwrap_or_else(|| stem.to_string());
 
@@ -124,6 +147,15 @@ mod tests {
         assert_eq!(
             g("/games/Dark Souls/Win64-Shipping.exe", None).title,
             "Dark Souls"
+        );
+        // Generic folders are skipped; UE shipping exes lose their suffix.
+        assert_eq!(
+            g(r"C:\Games\Stray\Binaries\Win64\game.exe", None).title,
+            "Stray"
+        );
+        assert_eq!(
+            g(r"C:\Games\X\Hogwarts-Win64-Shipping.exe", None).title,
+            "Hogwarts"
         );
         // Generic but nothing above it.
         assert_eq!(g(r"C:\start.exe", None).title, "start");
