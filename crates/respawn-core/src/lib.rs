@@ -3,6 +3,7 @@
 //! [`platform::Platform`].
 
 pub mod audio;
+pub mod covers;
 pub mod library;
 pub mod mock;
 pub mod model;

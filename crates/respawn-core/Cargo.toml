@@ -12,5 +12,14 @@ thiserror = "2.0.21"
 dirs = "6"
 log = "0.4.35"
 
+# Covers are fetched over HTTPS. Off Windows ureq keeps its default (rustls); on Windows it uses
+# Schannel through native-tls: no C crypto library to build, OS trust store, and the crate still
+# cross-checks from a Mac (aws-lc-sys needs the Windows SDK headers).
+[target.'cfg(not(windows))'.dependencies]
+ureq = "3.6"
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["gzip", "native-tls-no-default"] }
+
 [dev-dependencies]
 tempfile = "3"

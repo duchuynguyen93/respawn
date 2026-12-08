@@ -26,6 +26,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo build -p respawn-app -p respawn-probe --release
+      # The runner has no sound card, so an empty audio section is expected.
+      - run: cargo run -p respawn-probe --release
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: respawn-probe-report
+          path: target/release/respawn-probe-*.txt
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: respawn-windows
