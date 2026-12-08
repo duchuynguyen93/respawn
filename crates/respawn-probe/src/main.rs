@@ -4,6 +4,8 @@
 //! ```text
 //! respawn-probe                      report
 //! respawn-probe --set-default <id>   also switch the default audio device, then switch back
+//! respawn-probe --hdr <id> on|off    also set HDR on a display (id from the list), then restore
+//! respawn-probe --power <guid>       also activate a power plan, then restore
 //! ```
 //! Writes `respawn-probe-<unix time>.txt` next to the exe and prints the same text. User names
 //! in paths are replaced with `<user>`.
@@ -13,13 +15,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use respawn_core::audio::{AudioAction, AudioBackend, AudioState, Flow};
+use respawn_core::gamemode::{SysAction, SysState, SystemBackend};
 use respawn_core::model::{Game, Source};
 use respawn_core::pathutil::{is_within, path_components};
 use respawn_core::platform::Platform;
 use respawn_core::scan::ScanOutcome;
+use respawn_core::scan::battlenet::{client_exe_from_entries, parse_uid, scan_battlenet};
 use respawn_core::scan::steam::parse_library_folders;
 use respawn_core::store::Settings;
-use respawn_win::{WinPlatform, locate, redact};
+use respawn_win::{WinPlatform, locate, redact, system};
 
 const LIBRARY_CACHE_LISTING: usize = 50;
 const LIBRARY_CACHE_CHILDREN: usize = 6;
@@ -27,6 +31,8 @@ const GAMES_LISTED_PER_SOURCE: usize = 40;
 const LIBRARY_FOLDERS_FILES: &[&str] =
     &["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"];
 const SET_DEFAULT_PAUSE: Duration = Duration::from_secs(3);
+const SYSTEM_PAUSE: Duration = Duration::from_secs(5);
+const WINDOW_EXES_LISTED: usize = 20;
 
 /// Report text; user names are redacted on the way in.
 #[derive(Default)]
@@ -130,7 +136,13 @@ fn report_steam(r: &mut Report, root: Option<&Path>) {
 fn report_scan(r: &mut Report, outcomes: &[ScanOutcome]) -> Vec<Game> {
     r.section("Scan");
     let mut all = Vec::new();
-    for source in [Source::Steam, Source::Epic, Source::Gog] {
+    for source in [
+        Source::Steam,
+        Source::Epic,
+        Source::Gog,
+        Source::Ubisoft,
+        Source::Battlenet,
+    ] {
         let games: Vec<&Game> = outcomes
             .iter()
             .flat_map(|o| o.games.iter())
@@ -189,7 +201,7 @@ fn report_epic(r: &mut Report) {
 
 fn report_gog(r: &mut Report) {
     r.section("GOG");
-    let entries = locate::gog_entries();
+    let entries = locate::uninstall_entries();
     r.line(format!("uninstall entries in total: {}", entries.len()));
     for e in entries.iter().filter(|e| {
         e.publisher
@@ -343,6 +355,186 @@ fn set_default_roundtrip(r: &mut Report, audio: &mut dyn AudioBackend, id: &str)
     }
 }
 
+fn report_ubisoft(r: &mut Report) {
+    r.section("Ubisoft");
+    let entries = locate::ubisoft_entries();
+    r.line(format!("installs: {}", entries.len()));
+    for e in &entries {
+        r.line(format!(
+            "  id {} | dir {} | exists {}",
+            e.id,
+            display(&e.install_dir),
+            e.install_dir.is_dir()
+        ));
+    }
+}
+
+fn report_battlenet(r: &mut Report) {
+    r.section("Battle.net");
+    let entries = locate::uninstall_entries();
+    let client = client_exe_from_entries(&entries);
+    r.line(format!(
+        "client exe: {}",
+        client.as_deref().map(display).unwrap_or_else(|| "-".into())
+    ));
+    for e in entries.iter().filter(|e| {
+        e.uninstall_string
+            .as_deref()
+            .is_some_and(|u| u.contains("Battle.net"))
+            || e.display_name.as_deref() == Some("Battle.net")
+    }) {
+        let uid = e.uninstall_string.as_deref().and_then(parse_uid);
+        r.line(format!(
+            "  key {} | name {} | uid {} | location {}",
+            e.key_name,
+            e.display_name.as_deref().unwrap_or("-"),
+            uid.as_deref().unwrap_or("-"),
+            e.install_location
+                .as_deref()
+                .map(display)
+                .unwrap_or_else(|| "-".into()),
+        ));
+    }
+    let outcome = scan_battlenet(&entries, client.as_deref());
+    r.line(format!("scan: {} games", outcome.games.len()));
+    for g in &outcome.games {
+        r.line(format!("  {} | {}", g.id.as_str(), g.title));
+    }
+    for w in &outcome.warnings {
+        r.line(format!("warning: {w}"));
+    }
+}
+
+fn report_power(r: &mut Report, state: Option<&SysState>) {
+    r.section("Power plans");
+    let Some(state) = state else {
+        r.line("system state unavailable");
+        return;
+    };
+    r.line(format!("plans: {}", state.power_plans.len()));
+    for p in &state.power_plans {
+        r.line(format!(
+            "  {}{} | guid {}",
+            p.name,
+            if p.active { " (active)" } else { "" },
+            p.guid
+        ));
+    }
+}
+
+fn report_displays(r: &mut Report) {
+    r.section("Displays (HDR, experimental)");
+    let details = system::display_details();
+    r.line(format!("active displays: {}", details.len()));
+    for d in &details {
+        let raw = d
+            .raw
+            .map_or_else(|| "query failed".to_string(), |v| format!("0x{v:08x}"));
+        r.line(format!(
+            "  {} | id {} | raw {raw} | supported {} | enabled {}",
+            d.name, d.id, d.supported, d.enabled
+        ));
+    }
+}
+
+fn report_windows(r: &mut Report, state: Option<&SysState>) {
+    r.section("Top-level windows by exe");
+    let counts = system::window_counts();
+    r.line(format!(
+        "exes with visible top-level windows: {}, top {WINDOW_EXES_LISTED}:",
+        counts.len()
+    ));
+    for (exe, n) in counts.iter().take(WINDOW_EXES_LISTED) {
+        r.line(format!("  {exe}: {n}"));
+    }
+    if let Some(state) = state {
+        let with = state.processes.iter().filter(|p| p.has_window).count();
+        r.line(format!(
+            "processes: {} total, {with} with a window",
+            state.processes.len()
+        ));
+    }
+}
+
+/// Sets HDR on one display, waits, restores the state it had.
+fn hdr_roundtrip(r: &mut Report, sys: &mut dyn SystemBackend, id: &str, on: bool) {
+    r.section(&format!("--hdr {id} {}", if on { "on" } else { "off" }));
+    let Ok(before) = sys.state() else {
+        r.line("cannot read system state, nothing changed");
+        return;
+    };
+    let Some(d) = before.displays.iter().find(|d| d.id == id) else {
+        r.line("no active display with that id (use an id from the list above)");
+        return;
+    };
+    let original = d.hdr_on;
+    r.line(format!("{}: HDR {original} -> {on}", d.name));
+    let set = |sys: &mut dyn SystemBackend, on: bool| {
+        sys.apply(&SysAction::SetHdr {
+            display_id: id.to_string(),
+            on,
+        })
+    };
+    if let Err(e) = set(sys, on) {
+        r.line(format!("switch failed: {e}"));
+        return;
+    }
+    let now = sys
+        .state()
+        .ok()
+        .and_then(|s| s.displays.iter().find(|d| d.id == id).map(|d| d.hdr_on));
+    r.line(format!("after switch HDR reads {now:?}"));
+    r.line(format!(
+        "waiting {} s, then switching back",
+        SYSTEM_PAUSE.as_secs()
+    ));
+    std::thread::sleep(SYSTEM_PAUSE);
+    match set(sys, original) {
+        Ok(()) => r.line("restored"),
+        Err(e) => r.line(format!(
+            "RESTORE FAILED: {e} (set HDR back in Windows display settings)"
+        )),
+    }
+}
+
+/// Activates a power plan, waits, restores the one that was active.
+fn power_roundtrip(r: &mut Report, sys: &mut dyn SystemBackend, guid: &str) {
+    r.section(&format!("--power {guid}"));
+    let Ok(before) = sys.state() else {
+        r.line("cannot read system state, nothing changed");
+        return;
+    };
+    let Some(original) = before.power_plans.iter().find(|p| p.active) else {
+        r.line("no active plan reported, nothing changed");
+        return;
+    };
+    let original = original.guid.clone();
+    r.line(format!("active plan: {original} -> {guid}"));
+    let set = |sys: &mut dyn SystemBackend, g: &str| sys.apply(&SysAction::SetPowerPlan(g.into()));
+    if let Err(e) = set(sys, guid) {
+        r.line(format!("switch failed: {e}"));
+        return;
+    }
+    let now = sys.state().ok().and_then(|s| {
+        s.power_plans
+            .iter()
+            .find(|p| p.active)
+            .map(|p| p.guid.clone())
+    });
+    r.line(format!("after switch the active plan is {now:?}"));
+    r.line(format!(
+        "waiting {} s, then switching back",
+        SYSTEM_PAUSE.as_secs()
+    ));
+    std::thread::sleep(SYSTEM_PAUSE);
+    match set(sys, &original) {
+        Ok(()) => r.line("restored"),
+        Err(e) => r.line(format!(
+            "RESTORE FAILED: {e} (set the plan back in Windows power settings)"
+        )),
+    }
+}
+
 fn output_path(stamp: u64) -> PathBuf {
     let name = format!("respawn-probe-{stamp}.txt");
     std::env::current_exe()
@@ -351,28 +543,49 @@ fn output_path(stamp: u64) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn parse_args() -> Result<Option<String>, String> {
+#[derive(Default)]
+struct Args {
+    set_default: Option<String>,
+    hdr: Option<(String, bool)>,
+    power: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
-    let mut set_default = None;
+    let mut out = Args::default();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--set-default" => {
-                set_default = Some(args.next().ok_or("--set-default needs a device id")?);
+                out.set_default = Some(args.next().ok_or("--set-default needs a device id")?);
+            }
+            "--hdr" => {
+                let id = args.next().ok_or("--hdr needs a display id and on|off")?;
+                let on = match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err("--hdr needs on or off after the display id".into()),
+                };
+                out.hdr = Some((id, on));
+            }
+            "--power" => {
+                out.power = Some(args.next().ok_or("--power needs a plan GUID")?);
             }
             "-h" | "--help" => {
-                println!("respawn-probe [--set-default <audio device id>]");
+                println!(
+                    "respawn-probe [--set-default <audio device id>] [--hdr <display id> on|off] [--power <plan guid>]"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    Ok(set_default)
+    Ok(out)
 }
 
 fn main() {
     respawn_win::attach_parent_console();
     respawn_win::set_dpi_awareness();
-    let set_default = match parse_args() {
+    let args = match parse_args() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -397,11 +610,24 @@ fn main() {
     let games = report_scan(&mut r, &platform.scan(&settings));
     report_epic(&mut r);
     report_gog(&mut r);
+    report_ubisoft(&mut r);
+    report_battlenet(&mut r);
     let mut audio = platform.audio();
     report_audio(&mut r, audio.as_mut());
     report_processes(&mut r, &platform, &games);
-    if let Some(id) = set_default {
+    let mut sys = platform.system();
+    let state = sys.state().ok();
+    report_power(&mut r, state.as_ref());
+    report_displays(&mut r);
+    report_windows(&mut r, state.as_ref());
+    if let Some(id) = args.set_default {
         set_default_roundtrip(&mut r, audio.as_mut(), &id);
+    }
+    if let Some((id, on)) = args.hdr {
+        hdr_roundtrip(&mut r, sys.as_mut(), &id, on);
+    }
+    if let Some(guid) = args.power {
+        power_roundtrip(&mut r, sys.as_mut(), &guid);
     }
 
     let path = output_path(stamp);

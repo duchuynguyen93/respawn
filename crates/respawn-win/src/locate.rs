@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use respawn_core::scan::UninstallEntry;
+use respawn_core::scan::ubisoft::UbisoftEntry;
 
 /// Steam install folder: `HKCU\Software\Valve\Steam\SteamPath`, else
 /// `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. Must exist on disk.
@@ -18,9 +19,15 @@ pub fn epic_manifest_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-/// Uninstall entries of all three hives (the GOG scanner picks out its own).
-pub fn gog_entries() -> Vec<UninstallEntry> {
-    imp::gog_entries()
+/// Uninstall entries of all three hives (GOG and Battle.net pick out their own).
+pub fn uninstall_entries() -> Vec<UninstallEntry> {
+    imp::uninstall_entries()
+}
+
+/// `HKLM\SOFTWARE\(WOW6432Node\)ubisoft\Launcher\Installs\<id>`: the 32-bit view first, then
+/// the 64-bit one; an id found in both counts once. Entries without an `InstallDir` are skipped.
+pub fn ubisoft_entries() -> Vec<UbisoftEntry> {
+    imp::ubisoft_entries()
 }
 
 /// "Windows 11 Pro 24H2 (build 26100.1234)" or the closest the registry gives.
@@ -84,11 +91,43 @@ mod imp {
         }
     }
 
-    pub fn gog_entries() -> Vec<UninstallEntry> {
+    pub fn uninstall_entries() -> Vec<UninstallEntry> {
         let mut out = Vec::new();
         entries_under(LOCAL_MACHINE, UNINSTALL, &mut out);
         entries_under(LOCAL_MACHINE, UNINSTALL_32, &mut out);
         entries_under(CURRENT_USER, UNINSTALL, &mut out);
+        out
+    }
+
+    const UBISOFT_32: &str = r"SOFTWARE\WOW6432Node\ubisoft\Launcher\Installs";
+    const UBISOFT_64: &str = r"SOFTWARE\ubisoft\Launcher\Installs";
+
+    pub fn ubisoft_entries() -> Vec<UbisoftEntry> {
+        let mut out: Vec<UbisoftEntry> = Vec::new();
+        for path in [UBISOFT_32, UBISOFT_64] {
+            let Ok(root) = LOCAL_MACHINE.open(path) else {
+                continue;
+            };
+            let Ok(ids) = root.keys() else {
+                continue;
+            };
+            for id in ids {
+                if out.iter().any(|e| e.id == id) {
+                    continue;
+                }
+                let dir = root
+                    .open(&id)
+                    .ok()
+                    .and_then(|k| k.get_string("InstallDir").ok())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(dir) = dir {
+                    out.push(UbisoftEntry {
+                        id,
+                        install_dir: normalize_win_path(&dir),
+                    });
+                }
+            }
+        }
         out
     }
 
@@ -121,7 +160,11 @@ mod imp {
         None
     }
 
-    pub fn gog_entries() -> Vec<UninstallEntry> {
+    pub fn uninstall_entries() -> Vec<UninstallEntry> {
+        Vec::new()
+    }
+
+    pub fn ubisoft_entries() -> Vec<UbisoftEntry> {
         Vec::new()
     }
 

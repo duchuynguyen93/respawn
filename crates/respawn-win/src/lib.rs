@@ -11,6 +11,7 @@ pub mod locate;
 pub mod platform;
 pub mod redact;
 pub mod single_instance;
+pub mod system;
 pub mod tray;
 
 #[cfg(windows)]
@@ -21,6 +22,8 @@ mod policy_config;
 mod proc;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+mod version;
 
 pub use platform::WinPlatform;
 
@@ -44,8 +47,15 @@ pub enum WinError {
 }
 
 /// `FileDescription` from an exe's version resource, trimmed; `None` if absent.
-/// Stub everywhere for now; the Windows implementation lands with M2.
+/// Off Windows there is no version resource to read.
 pub fn file_description(path: &std::path::Path) -> Option<String> {
-    let _ = path;
-    None
+    #[cfg(windows)]
+    {
+        version::file_description(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }

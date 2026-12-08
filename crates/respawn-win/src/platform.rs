@@ -4,12 +4,15 @@
 use std::path::PathBuf;
 
 use respawn_core::audio::AudioBackend;
+use respawn_core::gamemode::SystemBackend;
 use respawn_core::model::Launch;
 use respawn_core::platform::{Platform, PlatformError};
 use respawn_core::scan::ScanOutcome;
+use respawn_core::scan::battlenet::{client_exe_from_entries, scan_battlenet};
 use respawn_core::scan::epic::scan_epic;
 use respawn_core::scan::gog::scan_gog;
 use respawn_core::scan::steam::scan_steam;
+use respawn_core::scan::ubisoft::scan_ubisoft;
 use respawn_core::store::Settings;
 use respawn_core::watch::ProcInfo;
 
@@ -73,9 +76,19 @@ impl Platform for WinPlatform {
         if let Some(dir) = locate::epic_manifest_dir() {
             out.push(scan_epic(&dir));
         }
-        let gog = locate::gog_entries();
-        if !gog.is_empty() {
-            out.push(scan_gog(&gog));
+        let uninstall = locate::uninstall_entries();
+        if !uninstall.is_empty() {
+            out.push(scan_gog(&uninstall));
+        }
+        let ubisoft = locate::ubisoft_entries();
+        if !ubisoft.is_empty() {
+            out.push(scan_ubisoft(&ubisoft));
+        }
+        // Battle.net has no registry key of its own besides its Uninstall entries.
+        let client = client_exe_from_entries(&uninstall);
+        let battlenet = scan_battlenet(&uninstall, client.as_deref());
+        if !battlenet.games.is_empty() || !battlenet.warnings.is_empty() {
+            out.push(battlenet);
         }
         out
     }
@@ -105,6 +118,10 @@ impl Platform for WinPlatform {
 
     fn audio(&self) -> Box<dyn AudioBackend> {
         Box::new(crate::audio::WinAudio::new())
+    }
+
+    fn system(&self) -> Box<dyn SystemBackend> {
+        Box::new(crate::system::WinSystem::new())
     }
 
     fn data_dir(&self) -> PathBuf {
