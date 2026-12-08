@@ -6,6 +6,7 @@
 mod app;
 mod assets;
 mod covers;
+mod gacha;
 mod i18n;
 mod logging;
 mod theme;

@@ -1,6 +1,7 @@
 //! Window chrome (title bar, rail, banner, toast) and the page switch.
 
 mod audio;
+mod gacha;
 mod gamemode;
 mod library;
 mod settings;
@@ -323,6 +324,7 @@ impl RespawnApp {
             .child(self.nav_item(Page::Library, "library-big", "nav.library", cx))
             .child(self.nav_item(Page::Audio, "volume-2", "nav.audio", cx))
             .child(self.nav_item(Page::GameMode, "zap", "nav.gamemode", cx))
+            .child(self.nav_item(Page::Gacha, "sparkles", "nav.gacha", cx))
             .child(self.nav_item(Page::Settings, "settings", "nav.settings", cx))
             .child(
                 div()
@@ -341,7 +343,7 @@ impl RespawnApp {
     }
 
     fn toast_layer(&self) -> Option<Div> {
-        let (key, _) = self.toast?;
+        let (text, _) = self.toast.as_ref()?;
         Some(
             div()
                 .absolute()
@@ -353,6 +355,7 @@ impl RespawnApp {
                 .child(
                     div()
                         .h(px(36.))
+                        .max_w(px(760.))
                         .px(px(16.))
                         .flex()
                         .items_center()
@@ -360,7 +363,7 @@ impl RespawnApp {
                         .bg(theme::color(theme::SURFACE_3))
                         .text_size(px(13.))
                         .text_color(theme::color(theme::TEXT))
-                        .child(self.tr(key)),
+                        .child(div().truncate().child(text.clone())),
                 ),
         )
     }
@@ -387,6 +390,10 @@ impl Render for RespawnApp {
                 self.editor_panel(cx).map(IntoElement::into_any_element),
             ),
             Page::GameMode => (self.game_mode_page(cx).into_any_element(), None),
+            Page::Gacha => (
+                self.gacha_page(viewport_w - RAIL_W, cx).into_any_element(),
+                None,
+            ),
             Page::Settings => (self.settings_page(cx).into_any_element(), None),
         };
         div()

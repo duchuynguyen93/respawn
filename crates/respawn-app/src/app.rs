@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
+use respawn_core::gacha::{GachaEvent, GachaStore, uigf};
 use respawn_core::gamemode::norm_exe;
 use respawn_core::{
     AppVolume, AudioProfile, AudioState, Filter, Flow, Game, GameId, GameModeConfig,
@@ -21,6 +22,7 @@ use respawn_core::{MockPlatform, mock_sessions};
 use respawn_win::tray::{self, TrayCommand, TrayEvent, TrayHandle};
 
 use crate::covers::{self, CoverCache, Lookup};
+use crate::gacha::GachaState;
 use crate::i18n::{Lang, t, tf};
 
 /// How often the UI drains the service channel and refreshes the playing clock.
@@ -39,6 +41,7 @@ pub enum Page {
     Library,
     Audio,
     GameMode,
+    Gacha,
     Settings,
 }
 
@@ -231,6 +234,7 @@ pub struct Inputs {
     pub gm_close: Entity<InputState>,
     pub gm_throttle: Entity<InputState>,
     pub rename: Entity<InputState>,
+    pub gacha_search: Entity<InputState>,
 }
 
 /// A mixer slider being moved: the last value that went to the service, and the one waiting.
@@ -306,7 +310,9 @@ pub struct RespawnApp {
     cover_done: Receiver<GameId>,
     volume_drags: HashMap<String, VolumeDrag>,
 
-    pub toast: Option<(&'static str, Instant)>,
+    pub toast: Option<(String, Instant)>,
+    pub gacha: GachaState,
+    pub gacha_store: GachaStore,
     /// Whole seconds of the last clock redraw, so the banner repaints once per second.
     last_clock_sec: u64,
     pub grid_scroll: UniformListScrollHandle,
@@ -324,6 +330,7 @@ impl RespawnApp {
     /// Builds the state and starts the service. No window yet: [`show_window`] opens one.
     pub fn new(boot: Boot, cx: &mut Context<Self>) -> Self {
         let Boot { platform, store } = boot;
+        let store_dir = store.dir().to_path_buf();
         let mut settings = store.load_settings();
         // The registry is the truth; the saved flag may be stale (entry removed by hand).
         if cfg!(windows) {
@@ -404,6 +411,8 @@ impl RespawnApp {
             cover_done,
             volume_drags: HashMap::new(),
             toast: None,
+            gacha: GachaState::new(),
+            gacha_store: GachaStore::new(store_dir.as_path()),
             last_clock_sec: 0,
             grid_scroll: UniformListScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
@@ -414,6 +423,7 @@ impl RespawnApp {
             window_subs: Vec::new(),
         };
         this.refresh_visible();
+        this.gacha.reload(&this.gacha_store);
         if this.settings.close_to_tray {
             this.start_tray();
         }
@@ -463,6 +473,7 @@ impl RespawnApp {
         let gm_close_input = input(window, cx, tr("gm.type_exe"));
         let gm_throttle_input = input(window, cx, tr("gm.type_exe"));
         let rename_input = input(window, cx, tr("detail.rename_placeholder"));
+        let gacha_search = input(window, cx, tr("gacha.search"));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&search, |this, state, ev: &InputEvent, cx| {
@@ -539,6 +550,15 @@ impl RespawnApp {
                 }
             }),
         );
+        subs.push(
+            cx.subscribe(&gacha_search, |this, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.gacha.query = state.read(cx).value().to_string();
+                    this.gacha.refilter();
+                    cx.notify();
+                }
+            }),
+        );
         // A search typed before the window was closed still filters the grid.
         let query = self.filter.query.clone();
         search.update(cx, |s, cx| s.set_value(query, window, cx));
@@ -551,6 +571,7 @@ impl RespawnApp {
             gm_close: gm_close_input,
             gm_throttle: gm_throttle_input,
             rename: rename_input,
+            gacha_search,
         });
         self.rename_synced = None;
         self.window_subs = subs;
@@ -671,13 +692,21 @@ impl RespawnApp {
             i.rename.update(cx, |s, cx| {
                 s.set_placeholder(tr("detail.rename_placeholder"), window, cx)
             });
+            i.gacha_search.update(cx, |s, cx| {
+                s.set_placeholder(tr("gacha.search"), window, cx)
+            });
         }
         self.sync_tray_labels();
         cx.notify();
     }
 
     pub fn show_toast(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        self.toast = Some((key, Instant::now()));
+        let text = self.tr(key);
+        self.show_toast_text(text, cx);
+    }
+
+    pub fn show_toast_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.toast = Some((text, Instant::now()));
         cx.notify();
     }
 
@@ -712,6 +741,7 @@ impl RespawnApp {
         self.last_clock_sec = now;
         if self
             .toast
+            .as_ref()
             .is_some_and(|(_, since)| since.elapsed() > TOAST_FOR)
         {
             self.toast = None;
@@ -782,8 +812,7 @@ impl RespawnApp {
                 self.gm_manual = active && manual;
             }
             ServiceEvent::System(state) => self.sys = state,
-            // The Gacha page (M3 UI) takes these over.
-            ServiceEvent::Gacha(_) => {}
+            ServiceEvent::Gacha(e) => self.handle_gacha(e),
             ServiceEvent::Warning(w) => {
                 self.warnings.push(w);
                 let extra = self.warnings.len().saturating_sub(WARNINGS_KEPT);
@@ -882,6 +911,10 @@ impl RespawnApp {
         self.gm_open = None;
         if page == Page::GameMode {
             self.service.send(ServiceCommand::RefreshSystem);
+        }
+        if page == Page::Gacha {
+            self.gacha.reload(&self.gacha_store);
+            self.service.send(ServiceCommand::GachaRefresh);
         }
         cx.notify();
     }
@@ -1086,6 +1119,109 @@ impl RespawnApp {
         window.defer(cx, move |window, cx| {
             field.update(cx, |s, cx| s.set_value(value, window, cx));
         });
+    }
+
+    // ---- gacha ---------------------------------------------------------------------------
+
+    fn handle_gacha(&mut self, ev: GachaEvent) {
+        match ev {
+            GachaEvent::Status(status) => {
+                let key = status.game;
+                let known = self.gacha.uids.get(key) != Some(&status.uids);
+                self.gacha.status.insert(key, status);
+                if known {
+                    self.gacha.reload(&self.gacha_store);
+                }
+            }
+            GachaEvent::Updated { game, uid, .. } => {
+                if self.gacha.game == Some(game) && self.gacha.uid.as_deref() == Some(uid.as_str())
+                {
+                    self.gacha.reload_data(&self.gacha_store);
+                } else {
+                    self.gacha.reload(&self.gacha_store);
+                }
+            }
+            GachaEvent::Reminder { game } => {
+                let name = respawn_core::gacha::game_by_key(game).map_or(game, |g| g.name);
+                let title = self.tr("gacha.remind_title");
+                let body = self.trf("gacha.remind_body", &[("game", name)]);
+                if let Some((tray, _)) = &self.tray {
+                    tray.send(TrayCommand::Notify { title, body });
+                } else {
+                    self.toast = Some((body, Instant::now()));
+                }
+            }
+        }
+    }
+
+    pub fn gacha_sync(&mut self, game: &'static str) {
+        self.service.send(ServiceCommand::GachaSync(game));
+    }
+
+    /// Asks for the game folder; `None` forgets the choice and goes back to detection.
+    pub fn gacha_set_dir(&mut self, game: &'static str, dir: Option<PathBuf>) {
+        self.service
+            .send(ServiceCommand::GachaSetInstallDir { game, dir });
+    }
+
+    pub fn gacha_pick_dir(&mut self, game: &'static str, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.tr("gacha.pick_dir_prompt").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if let Some(dir) = paths.into_iter().next() {
+                let _ = this.update(cx, |s, _| s.gacha_set_dir(game, Some(dir)));
+            }
+        })
+        .detach();
+    }
+
+    /// Asks for a folder and writes every stored account as one UIGF v4 file.
+    pub fn gacha_export(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.tr("gacha.export_prompt").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if let Some(dir) = paths.into_iter().next() {
+                let _ = this.update(cx, |s, cx| s.gacha_export_to(&dir, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub fn gacha_export_to(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
+        let mut archives = Vec::new();
+        for g in respawn_core::gacha::GAMES {
+            for uid in self.gacha_store.uids(g.key) {
+                archives.extend(self.gacha_store.load(g.key, &uid));
+            }
+        }
+        if archives.is_empty() {
+            self.show_toast("gacha.export_empty", cx);
+            return;
+        }
+        match uigf::write_export(dir, &archives, now_secs(), env!("CARGO_PKG_VERSION")) {
+            Ok(path) => {
+                let text = self.trf("gacha.exported", &[("path", &path.display().to_string())]);
+                self.show_toast_text(text, cx);
+            }
+            Err(e) => {
+                log::warn!("gacha export failed: {e}");
+                self.show_toast("gacha.export_failed", cx);
+            }
+        }
     }
 
     // ---- manual games --------------------------------------------------------------------
@@ -1665,6 +1801,7 @@ impl RespawnApp {
                         "page" => match arg {
                             "audio" => this.set_page(Page::Audio, cx),
                             "gamemode" => this.set_page(Page::GameMode, cx),
+                            "gacha" => this.set_page(Page::Gacha, cx),
                             "settings" => this.set_page(Page::Settings, cx),
                             _ => this.set_page(Page::Library, cx),
                         },
@@ -1706,6 +1843,17 @@ impl RespawnApp {
                             PathBuf::from(r"C:\Games\Hollow Fields\Win64\game.exe"),
                             cx,
                         ),
+                        "gacha" => {
+                            if let Some(g) = respawn_core::gacha::game_by_key(arg) {
+                                this.set_page(Page::Gacha, cx);
+                                this.gacha.select_game(g.key, &this.gacha_store);
+                            }
+                            cx.notify();
+                        }
+                        "gachahist" => {
+                            this.page_scroll.scroll_to_bottom();
+                            cx.notify();
+                        }
                         "detailscroll" => {
                             this.detail_scroll.scroll_to_bottom();
                             cx.notify();

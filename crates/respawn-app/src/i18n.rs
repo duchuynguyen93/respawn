@@ -110,6 +110,16 @@ mod tests {
     }
 
     #[test]
+    fn every_gacha_banner_has_a_name() {
+        for g in respawn_core::gacha::GAMES {
+            for b in g.banners {
+                assert!(EN.contains_key(b.name_key), "en {}", b.name_key);
+                assert!(VI.contains_key(b.name_key), "vi {}", b.name_key);
+            }
+        }
+    }
+
+    #[test]
     fn no_empty_translations() {
         assert!(EN.values().chain(VI.values()).all(|v| !v.trim().is_empty()));
     }

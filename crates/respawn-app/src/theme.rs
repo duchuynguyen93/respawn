@@ -15,6 +15,11 @@ pub const ACCENT: u32 = 0xFF5A36;
 pub const ACCENT_HOVER: u32 = 0xFF7452;
 pub const LIVE: u32 = 0x3DDC97;
 pub const DANGER: u32 = 0xF87171;
+/// Warm tone for reminders and "needs your attention" lines (not an error).
+pub const WARN: u32 = 0xE8A94B;
+/// Item ranks in the Gacha history: top rank and second rank.
+pub const RANK_TOP: u32 = 0xF0C060;
+pub const RANK_MID: u32 = 0xB79CF5;
 
 pub const FONT: &str = "Inter";
 pub const FONT_MONO: &str = "JetBrains Mono";

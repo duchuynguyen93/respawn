@@ -43,6 +43,8 @@ icons!(
     "clock",
     "trash",
     "zap",
+    "sparkles",
+    "download",
 );
 
 pub struct Assets;
