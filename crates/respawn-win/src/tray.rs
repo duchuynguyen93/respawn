@@ -1,8 +1,10 @@
 //! Notification-area icon on its own thread.
 //!
-//! The thread owns a message-only window, the icon and the popup menu. The app talks to it
-//! through [`TrayHandle`]: it reads [`TrayEvent`]s from `events` and sends [`TrayCommand`]s with
-//! [`TrayHandle::send`]. The icon is added again when Explorer restarts (`TaskbarCreated`), and
+//! The thread owns a message-only window, the icon and the popup menu. [`spawn`] returns a
+//! [`TrayHandle`] (send [`TrayCommand`]s with [`TrayHandle::send`]; it is `Send + Sync`) and,
+//! separately, the `Receiver` of [`TrayEvent`]s so the two can live on different threads.
+//!
+//! The icon is added again when Explorer restarts (`TaskbarCreated`), and
 //! while the first add keeps failing (Explorer not up yet at logon) it is retried every second.
 
 use std::sync::mpsc::Receiver;
@@ -37,7 +39,6 @@ pub fn tooltip(playing: Option<&str>) -> String {
 
 /// A running tray thread. Dropping it removes the icon and stops the thread.
 pub struct TrayHandle {
-    pub events: Receiver<TrayEvent>,
     inner: imp::Inner,
 }
 
@@ -49,7 +50,7 @@ impl TrayHandle {
 
 /// Starts the tray thread and waits until its window exists. `Err` means there is no tray (the
 /// app should then quit on close instead of hiding).
-pub fn spawn() -> Result<TrayHandle, WinError> {
+pub fn spawn() -> Result<(TrayHandle, Receiver<TrayEvent>), WinError> {
     imp::spawn()
 }
 
@@ -71,7 +72,7 @@ mod imp {
         pub fn send(&self, _command: TrayCommand) {}
     }
 
-    pub fn spawn() -> Result<TrayHandle, WinError> {
+    pub fn spawn() -> Result<(TrayHandle, Receiver<TrayEvent>), WinError> {
         Err(WinError::Unsupported)
     }
 }
@@ -153,24 +154,24 @@ mod imp {
         }
     }
 
-    impl Drop for TrayHandle {
+    impl Drop for Inner {
         fn drop(&mut self) {
             // SAFETY: as in `send`.
             unsafe {
                 let _ = PostMessageW(
-                    Some(HWND(self.inner.hwnd as *mut _)),
+                    Some(HWND(self.hwnd as *mut _)),
                     WM_CLOSE,
                     WPARAM(0),
                     LPARAM(0),
                 );
             }
-            if let Some(t) = self.inner.thread.take() {
+            if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
         }
     }
 
-    pub fn spawn() -> Result<TrayHandle, WinError> {
+    pub fn spawn() -> Result<(TrayHandle, Receiver<TrayEvent>), WinError> {
         let (events_tx, events_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
@@ -179,14 +180,16 @@ mod imp {
             .spawn(move || thread_main(events_tx, cmd_rx, ready_tx))
             .map_err(|e| WinError::Os(format!("tray thread: {e}")))?;
         match ready_rx.recv() {
-            Ok(Ok(hwnd)) => Ok(TrayHandle {
-                events: events_rx,
-                inner: Inner {
-                    hwnd,
-                    commands: cmd_tx,
-                    thread: Some(thread),
+            Ok(Ok(hwnd)) => Ok((
+                TrayHandle {
+                    inner: Inner {
+                        hwnd,
+                        commands: cmd_tx,
+                        thread: Some(thread),
+                    },
                 },
-            }),
+                events_rx,
+            )),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(WinError::Os(e))
@@ -500,6 +503,12 @@ mod tests {
         assert_eq!(tooltip(None), "Respawn");
         assert_eq!(tooltip(Some("  ")), "Respawn");
         assert_eq!(tooltip(Some("Hades II")), "Respawn \u{b7} Playing Hades II");
+    }
+
+    #[test]
+    fn handle_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TrayHandle>();
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! `com-policy-config` crate pins an older `windows` version.
 //!
 //! Interface layout (GUIDs and method order) taken from `com-policy-config` 0.6.0,
-//! https://crates.io/crates/com-policy-config, MIT License, Copyright (c) its authors.
+//! https://crates.io/crates/com-policy-config, MIT License, Copyright (c) 2020 sidit77.
 //! Only the vtable shape is reused; parameter types that this crate never calls are
 //! declared as raw pointers.
 
