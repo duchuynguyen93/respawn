@@ -1,4 +1,4 @@
-//! Gacha page: game tabs, sync status, one card per banner and the history table.
+//! Gacha tab of the HoYoverse page: game tabs, sync status, one card per banner and the history table.
 
 use std::ops::Range;
 
@@ -48,12 +48,12 @@ impl RespawnApp {
     }
 
     /// "3 days ago", "just now" ...
-    fn ago_text(&self, secs: u64) -> String {
+    pub(super) fn ago_text(&self, secs: u64) -> String {
         let (key, n) = ago_parts(secs);
         self.trf(key, &[("n", &n.to_string())])
     }
 
-    fn accent_button(
+    pub(super) fn accent_button(
         &self,
         id: &'static str,
         glyph: &str,
@@ -910,11 +910,8 @@ impl RespawnApp {
             )
     }
 
-    pub(super) fn gacha_page(
-        &mut self,
-        content_w: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    /// The Gacha tab of the HoYoverse page (the page adds the scroll area and the tab bar).
+    pub(super) fn gacha_body(&mut self, content_w: f32, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap(px(20.));
         let game = self.gacha.game.and_then(game_by_key);
         match game {
@@ -974,18 +971,12 @@ impl RespawnApp {
                 }
             }
         }
-        div()
-            .id("gacha-page")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.page_scroll)
-            .p(px(24.))
-            .child(col)
+        col
     }
 }
 
 /// First 120 characters of an error, so one long message cannot break the row.
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     let mut out: String = text.chars().take(120).collect();
     if text.chars().count() > 120 {
         out.push('\u{2026}');

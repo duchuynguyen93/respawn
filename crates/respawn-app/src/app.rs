@@ -11,6 +11,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use respawn_core::gacha::{GachaEvent, GachaStore, uigf};
 use respawn_core::gamemode::norm_exe;
+use respawn_core::hoyolab::{self, GameConfig, HoyolabEvent, NoticeKind, Secret};
 use respawn_core::{
     AppVolume, AudioProfile, AudioState, Filter, Flow, Game, GameId, GameModeConfig,
     GameModeOverride, HdrChoice, Library, Platform, PlayStats, ScanOutcome, Service,
@@ -23,6 +24,7 @@ use respawn_win::tray::{self, TrayCommand, TrayEvent, TrayHandle};
 
 use crate::covers::{self, CoverCache, Lookup};
 use crate::gacha::GachaState;
+use crate::hoyolab::{HoyoState, HoyoTab, duration_text};
 use crate::i18n::{Lang, t, tf};
 
 /// How often the UI drains the service channel and refreshes the playing clock.
@@ -235,6 +237,8 @@ pub struct Inputs {
     pub gm_throttle: Entity<InputState>,
     pub rename: Entity<InputState>,
     pub gacha_search: Entity<InputState>,
+    /// HoYoLAB cookie, shown as dots.
+    pub hoyo_cookie: Entity<InputState>,
 }
 
 /// A mixer slider being moved: the last value that went to the service, and the one waiting.
@@ -313,6 +317,7 @@ pub struct RespawnApp {
     pub toast: Option<(String, Instant)>,
     pub gacha: GachaState,
     pub gacha_store: GachaStore,
+    pub hoyo: HoyoState,
     /// Whole seconds of the last clock redraw, so the banner repaints once per second.
     last_clock_sec: u64,
     pub grid_scroll: UniformListScrollHandle,
@@ -413,6 +418,7 @@ impl RespawnApp {
             toast: None,
             gacha: GachaState::new(),
             gacha_store: GachaStore::new(store_dir.as_path()),
+            hoyo: HoyoState::new(),
             last_clock_sec: 0,
             grid_scroll: UniformListScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
@@ -474,6 +480,11 @@ impl RespawnApp {
         let gm_throttle_input = input(window, cx, tr("gm.type_exe"));
         let rename_input = input(window, cx, tr("detail.rename_placeholder"));
         let gacha_search = input(window, cx, tr("gacha.search"));
+        let hoyo_cookie = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(tr("hoyo.login.placeholder"))
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&search, |this, state, ev: &InputEvent, cx| {
@@ -559,6 +570,15 @@ impl RespawnApp {
                 }
             }),
         );
+        subs.push(cx.subscribe_in(
+            &hoyo_cookie,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.hoyo_sign_in(window, cx);
+                }
+            },
+        ));
         // A search typed before the window was closed still filters the grid.
         let query = self.filter.query.clone();
         search.update(cx, |s, cx| s.set_value(query, window, cx));
@@ -572,6 +592,7 @@ impl RespawnApp {
             gm_throttle: gm_throttle_input,
             rename: rename_input,
             gacha_search,
+            hoyo_cookie,
         });
         self.rename_synced = None;
         self.window_subs = subs;
@@ -735,7 +756,10 @@ impl RespawnApp {
         }
         self.debug_tray(&mut req);
         let now = now_secs();
-        if !self.running.is_empty() && now != self.last_clock_sec {
+        // The playing clock and the stamina counters tick once a second.
+        let notes_open =
+            self.page == Page::Gacha && self.hoyo.tab == HoyoTab::Notes && self.hoyo.signed_in();
+        if (!self.running.is_empty() || notes_open) && now != self.last_clock_sec {
             changed = true;
         }
         self.last_clock_sec = now;
@@ -813,8 +837,7 @@ impl RespawnApp {
             }
             ServiceEvent::System(state) => self.sys = state,
             ServiceEvent::Gacha(e) => self.handle_gacha(e),
-            // The HoYoLAB page (M4 UI) takes these over.
-            ServiceEvent::Hoyolab(_) => {}
+            ServiceEvent::Hoyolab(e) => self.handle_hoyolab(e),
             ServiceEvent::Warning(w) => {
                 self.warnings.push(w);
                 let extra = self.warnings.len().saturating_sub(WARNINGS_KEPT);
@@ -917,6 +940,10 @@ impl RespawnApp {
         if page == Page::Gacha {
             self.gacha.reload(&self.gacha_store);
             self.service.send(ServiceCommand::GachaRefresh);
+            if self.hoyo.tab == HoyoTab::Notes {
+                self.service
+                    .send(ServiceCommand::HoyolabRefresh { force: false });
+            }
         }
         cx.notify();
     }
@@ -1154,6 +1181,134 @@ impl RespawnApp {
                 }
             }
         }
+    }
+
+    // ---- hoyolab -------------------------------------------------------------------------
+
+    fn handle_hoyolab(&mut self, ev: HoyolabEvent) {
+        self.hoyo.apply(&ev);
+        if let HoyolabEvent::Notice(n) = ev {
+            let (title, body) = self.hoyo_notice_text(n.game, &n.kind);
+            if let Some((tray, _)) = &self.tray {
+                tray.send(TrayCommand::Notify { title, body });
+            } else {
+                self.toast = Some((format!("{title}. {body}"), Instant::now()));
+            }
+        }
+    }
+
+    /// Tray title and body of a notice, in the current language.
+    fn hoyo_notice_text(&self, game: &str, kind: &NoticeKind) -> (String, String) {
+        let name = hoyolab::game_by_key(game).map_or(game, |g| g.name);
+        let g = [("game", name)];
+        match kind {
+            NoticeKind::StaminaHigh {
+                current,
+                max,
+                full_at,
+            } => {
+                let stamina = self.tr(&format!("hoyo.stamina.{game}"));
+                let left = full_at.map(|t| t.saturating_sub(now_secs()));
+                let when = match left {
+                    Some(s) if s > 0 => self.trf("hoyo.full_in", &[("t", &duration_text(s))]),
+                    _ => self.tr("hoyo.full"),
+                };
+                (
+                    self.trf(
+                        "hoyo.nt.stamina.title",
+                        &[("game", name), ("stamina", &stamina)],
+                    ),
+                    self.trf(
+                        "hoyo.nt.stamina.body",
+                        &[
+                            ("cur", &current.to_string()),
+                            ("max", &max.to_string()),
+                            ("when", &when),
+                        ],
+                    ),
+                )
+            }
+            NoticeKind::ExpeditionsDone => (
+                self.trf("hoyo.nt.exp.title", &g),
+                self.tr("hoyo.nt.exp.body"),
+            ),
+            NoticeKind::DailyPending { done, total } => (
+                self.trf("hoyo.nt.daily.title", &g),
+                self.trf(
+                    "hoyo.nt.daily.body",
+                    &[("done", &done.to_string()), ("total", &total.to_string())],
+                ),
+            ),
+            NoticeKind::CheckInDone { total_days } => (
+                self.trf("hoyo.nt.ck_done.title", &g),
+                match total_days {
+                    Some(n) => self.trf("hoyo.nt.ck_done.body_days", &[("n", &n.to_string())]),
+                    None => self.tr("hoyo.nt.ck_done.body"),
+                },
+            ),
+            NoticeKind::CheckInNeedsVerification => (
+                self.trf("hoyo.nt.ck_verify.title", &g),
+                self.tr("hoyo.nt.ck_verify.body"),
+            ),
+            NoticeKind::CookieExpired => (
+                self.tr("hoyo.nt.cookie.title"),
+                self.tr("hoyo.nt.cookie.body"),
+            ),
+        }
+    }
+
+    pub fn set_hoyo_tab(&mut self, tab: HoyoTab, cx: &mut Context<Self>) {
+        self.hoyo.tab = tab;
+        if tab == HoyoTab::Notes {
+            self.service
+                .send(ServiceCommand::HoyolabRefresh { force: false });
+        }
+        cx.notify();
+    }
+
+    /// Sends what is in the cookie field and empties it at once, so the secret does not stay
+    /// in the widget.
+    pub fn hoyo_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.inputs.as_ref().map(|i| i.hoyo_cookie.clone()) else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.hoyo.errors.remove(&None);
+        self.service
+            .send(ServiceCommand::HoyolabSetCookie(Secret::from(text)));
+        input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn hoyo_sign_out(&mut self, cx: &mut Context<Self>) {
+        self.service.send(ServiceCommand::HoyolabSignOut);
+        cx.notify();
+    }
+
+    pub fn hoyo_refresh(&mut self) {
+        self.service
+            .send(ServiceCommand::HoyolabRefresh { force: true });
+    }
+
+    pub fn hoyo_check_in(&mut self, game: &'static str) {
+        self.service.send(ServiceCommand::HoyolabCheckIn(game));
+    }
+
+    pub fn hoyo_open_check_in(&mut self, game: &'static str) {
+        self.service.send(ServiceCommand::HoyolabOpenCheckIn(game));
+    }
+
+    /// Changes one game's switches. The service answers with the new status.
+    pub fn hoyo_edit_config(&mut self, game: &'static str, edit: impl FnOnce(&mut GameConfig)) {
+        let Some(mut config) = self.hoyo.game(game).map(|g| g.config.clone()) else {
+            return;
+        };
+        edit(&mut config);
+        self.service
+            .send(ServiceCommand::HoyolabSetConfig { game, config });
     }
 
     pub fn gacha_sync(&mut self, game: &'static str) {
@@ -1781,7 +1936,8 @@ impl RespawnApp {
     /// Debug-only scripted steps for automatic screenshots, e.g.
     /// `RESPAWN_DEMO="page:audio,edit:0"`. Steps: `page:audio|gamemode|settings|library`, `try:1|0`,
     /// `gm:enable|hdr|power|close|throttle|pickpower|pickclose`, `detailgm`, `select:N` and
-    /// `launch:N` (N indexes the visible grid), `lang:vi`, `edit:N` (profile N), `fav:N`.
+    /// `launch:N` (N indexes the visible grid), `lang:vi`, `edit:N` (profile N), `fav:N`,
+    /// `page:hoyo`, `hoyotab:notes|gacha`, `hoyosignedout`.
     fn run_demo_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(script) = std::env::var("RESPAWN_DEMO")
             .ok()
@@ -1803,7 +1959,11 @@ impl RespawnApp {
                         "page" => match arg {
                             "audio" => this.set_page(Page::Audio, cx),
                             "gamemode" => this.set_page(Page::GameMode, cx),
-                            "gacha" => this.set_page(Page::Gacha, cx),
+                            "gacha" => {
+                                this.hoyo.tab = HoyoTab::Gacha;
+                                this.set_page(Page::Gacha, cx)
+                            }
+                            "hoyo" => this.set_page(Page::Gacha, cx),
                             "settings" => this.set_page(Page::Settings, cx),
                             _ => this.set_page(Page::Library, cx),
                         },
@@ -1852,6 +2012,15 @@ impl RespawnApp {
                             }
                             cx.notify();
                         }
+                        "hoyotab" => this.set_hoyo_tab(
+                            if arg == "notes" {
+                                HoyoTab::Notes
+                            } else {
+                                HoyoTab::Gacha
+                            },
+                            cx,
+                        ),
+                        "hoyosignedout" => this.hoyo_sign_out(cx),
                         "gachahist" => {
                             this.page_scroll.scroll_to_bottom();
                             cx.notify();

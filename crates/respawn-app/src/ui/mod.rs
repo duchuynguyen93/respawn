@@ -3,6 +3,7 @@
 mod audio;
 mod gacha;
 mod gamemode;
+mod hoyolab;
 mod library;
 mod settings;
 pub mod widgets;
@@ -324,7 +325,7 @@ impl RespawnApp {
             .child(self.nav_item(Page::Library, "library-big", "nav.library", cx))
             .child(self.nav_item(Page::Audio, "volume-2", "nav.audio", cx))
             .child(self.nav_item(Page::GameMode, "zap", "nav.gamemode", cx))
-            .child(self.nav_item(Page::Gacha, "sparkles", "nav.gacha", cx))
+            .child(self.nav_item(Page::Gacha, "sparkles", "nav.hoyo", cx))
             .child(self.nav_item(Page::Settings, "settings", "nav.settings", cx))
             .child(
                 div()
@@ -391,7 +392,8 @@ impl Render for RespawnApp {
             ),
             Page::GameMode => (self.game_mode_page(cx).into_any_element(), None),
             Page::Gacha => (
-                self.gacha_page(viewport_w - RAIL_W, cx).into_any_element(),
+                self.hoyoverse_page(viewport_w - RAIL_W, cx)
+                    .into_any_element(),
                 None,
             ),
             Page::Settings => (self.settings_page(cx).into_any_element(), None),

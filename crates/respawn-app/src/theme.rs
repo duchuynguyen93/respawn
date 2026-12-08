@@ -17,6 +17,8 @@ pub const LIVE: u32 = 0x3DDC97;
 pub const DANGER: u32 = 0xF87171;
 /// Warm tone for reminders and "needs your attention" lines (not an error).
 pub const WARN: u32 = 0xE8A94B;
+/// Cool end of the stamina bar; it warms to `WARN` as the bar fills.
+pub const STAMINA_COOL: u32 = 0x6FA8DC;
 /// Item ranks in the Gacha history: top rank and second rank.
 pub const RANK_TOP: u32 = 0xF0C060;
 pub const RANK_MID: u32 = 0xB79CF5;

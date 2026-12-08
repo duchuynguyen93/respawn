@@ -7,6 +7,7 @@ mod app;
 mod assets;
 mod covers;
 mod gacha;
+mod hoyolab;
 mod i18n;
 mod logging;
 mod theme;
