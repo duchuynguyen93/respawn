@@ -42,3 +42,10 @@ pub enum WinError {
     #[error("{0}")]
     Os(String),
 }
+
+/// `FileDescription` from an exe's version resource, trimmed; `None` if absent.
+/// Stub everywhere for now; the Windows implementation lands with M2.
+pub fn file_description(path: &std::path::Path) -> Option<String> {
+    let _ = path;
+    None
+}
