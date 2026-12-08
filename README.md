@@ -18,6 +18,13 @@ Status: early development (M0, runs on a mock platform on macOS/Linux).
     cargo test --workspace
     cargo run -p respawn-app
 
+## Credits
+
+- Save game locations come from the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest)
+  by mtkennerly (code under MIT), whose data is built from [PCGamingWiki](https://www.pcgamingwiki.com/)
+  (CC BY-NC-SA 3.0). Respawn downloads it at run time, only when you switch save backup on, and never
+  ships it. Use of that data is for personal, non-commercial purposes.
+
 ## License
 
 MIT

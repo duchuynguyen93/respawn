@@ -27,6 +27,7 @@ use crate::hoyolab::{GameConfig, HoyolabEvent, HoyolabHub, Secret};
 use crate::model::{Game, GameId, GameMeta, Launch, Source};
 use crate::platform::Platform;
 use crate::playtime::Session;
+use crate::saves::{SavesConfig, SavesEvent, SavesHub};
 use crate::scan::ScanOutcome;
 use crate::store::{Settings, Store};
 use crate::watch::{Tracker, WatchEvent};
@@ -123,6 +124,27 @@ pub enum ServiceCommand {
     },
     /// HoYoLAB: open the check-in page of a game in the browser (for a captcha).
     HoyolabOpenCheckIn(&'static str),
+    /// Saves: back the game up now (not when the feature or the game is switched off). Answered
+    /// by `SavesEvent::BackupDone`.
+    SavesBackupNow(GameId),
+    /// Saves: put `backup` (a zip in the game's backup folder) back. Refused while the game runs.
+    /// Answered by `SavesEvent::RestoreDone` or `SavesEvent::Error`.
+    SavesRestore {
+        game: GameId,
+        backup: PathBuf,
+    },
+    /// Saves: replace the config (saved to disk). Answered by `SavesEvent::Status`.
+    SavesSetConfig(SavesConfig),
+    /// Saves: download the manifest now. Answered by `SavesEvent::Status` (twice: while
+    /// updating, then done).
+    SavesUpdateManifest,
+    /// Saves: report the save locations and backups of a game (`Locations`, `Backups`).
+    SavesRefresh(GameId),
+    /// Saves: list the files inside one backup (`BackupContents`).
+    SavesInspect {
+        game: GameId,
+        backup: PathBuf,
+    },
     /// Ends running sessions, undoes active profiles, stops the thread.
     Shutdown,
 }
@@ -147,6 +169,8 @@ pub enum ServiceEvent {
     Gacha(GachaEvent),
     /// HoYoLAB notes, check-in and tray notices.
     Hoyolab(HoyolabEvent),
+    /// Save backup: status, locations, backups, results.
+    Saves(SavesEvent),
     Warning(String),
 }
 
@@ -234,6 +258,7 @@ struct Worker {
     poll_now: bool,
     gacha: GachaHub,
     hoyolab: HoyolabHub,
+    saves: SavesHub,
 }
 
 fn flatten(scans: &[ScanOutcome]) -> Vec<Game> {
@@ -274,6 +299,17 @@ impl Worker {
                 let _ = hoyolab_events.send(ServiceEvent::Hoyolab(e));
             },
         );
+        let saves_events = events.clone();
+        let mut saves = SavesHub::new(
+            platform.clone(),
+            store.dir(),
+            config.clock.clone(),
+            &games,
+            move |e| {
+                let _ = saves_events.send(ServiceEvent::Saves(e));
+            },
+        );
+        saves.set_steam_root(settings.steam_root.clone());
         Worker {
             platform,
             store,
@@ -302,6 +338,7 @@ impl Worker {
             poll_now: false,
             gacha,
             hoyolab,
+            saves,
         }
     }
 
@@ -326,6 +363,7 @@ impl Worker {
         self.update_watch_names();
         self.rescan();
         self.gacha.refresh_all(&self.games);
+        self.saves.announce();
         let mut next_poll = Instant::now();
         loop {
             if self.poll_now {
@@ -458,7 +496,10 @@ impl Worker {
                 self.games = g;
                 self.poll_now = true;
             }
-            ServiceCommand::SetSettings(s) => self.settings = s.sanitized(),
+            ServiceCommand::SetSettings(s) => {
+                self.settings = s.sanitized();
+                self.saves.set_steam_root(self.settings.steam_root.clone());
+            }
             ServiceCommand::SetMeta(m) => {
                 self.meta = m;
                 self.poll_now = true;
@@ -505,6 +546,16 @@ impl Worker {
                 }
                 None => log::warn!("hoyolab: unknown game {game}"),
             },
+            ServiceCommand::SavesBackupNow(id) => self.saves.backup_now(&id, &self.games),
+            ServiceCommand::SavesRestore { game, backup } => {
+                self.saves.restore(&game, backup, &self.games);
+            }
+            ServiceCommand::SavesSetConfig(c) => self.saves.set_config(c, &self.games),
+            ServiceCommand::SavesUpdateManifest => self.saves.update_manifest(&self.games),
+            ServiceCommand::SavesRefresh(id) => self.saves.refresh(&id, &self.games),
+            ServiceCommand::SavesInspect { game, backup } => {
+                self.saves.inspect(&game, backup, &self.games);
+            }
             ServiceCommand::Shutdown => {}
         }
     }
@@ -527,7 +578,10 @@ impl Worker {
         for ev in self.tracker.feed(now, &procs, &self.games) {
             match ev {
                 WatchEvent::Started { .. } => {}
-                WatchEvent::Stopped { game, session } => self.record(game, session),
+                WatchEvent::Stopped { game, session } => {
+                    self.saves.on_stopped(&game, now);
+                    self.record(game, session);
+                }
                 WatchEvent::AppStarted { exe_name } => {
                     self.apps_running.insert(exe_name);
                 }
@@ -537,6 +591,8 @@ impl Worker {
             }
         }
         let running = self.tracker.running();
+        let running_ids: Vec<GameId> = running.iter().map(|(g, _)| g.clone()).collect();
+        self.saves.poll(now, &running_ids, &self.games);
         if running != self.last_running {
             self.last_running = running.clone();
             self.emit(ServiceEvent::Running(running));
@@ -779,6 +835,7 @@ impl Worker {
         self.store.clear_restore_point();
         self.gacha.shutdown();
         self.hoyolab.shutdown();
+        self.saves.shutdown();
     }
 }
 
@@ -1359,5 +1416,326 @@ mod tests {
             .unwrap();
         assert_eq!(archive.items.len(), 25);
         handle.shutdown();
+    }
+
+    mod saves_tests {
+        use super::*;
+        use crate::saves::mock::MockManifestHttp;
+        use crate::saves::{
+            BackupOutcome, ManifestState, SavesConfig, SavesErrorKind, SavesEvent, SavesStatus,
+        };
+
+        const STARDEW: &str = "steam:413150";
+        const HADES: &str = "steam:1145350";
+
+        fn saves_rig(http: Arc<MockManifestHttp>) -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path());
+            let platform = Arc::new(
+                MockPlatform::new()
+                    .with_data_dir(dir.path())
+                    .with_saves_http(http),
+            );
+            let clock = Arc::new(AtomicU64::new(1000));
+            let c = clock.clone();
+            let config = ServiceConfig {
+                poll_interval: Some(Duration::from_millis(5)),
+                clock: Arc::new(move || c.load(Ordering::SeqCst)),
+                debounce_polls: 2,
+                min_session_secs: 30,
+            };
+            let (handle, rx) = Service::spawn(platform.clone(), store.clone(), config);
+            Rig {
+                platform,
+                store,
+                clock,
+                handle,
+                rx,
+                _dir: dir,
+            }
+        }
+
+        impl Rig {
+            fn saves_status(&self, f: impl Fn(&SavesStatus) -> bool) -> SavesStatus {
+                self.wait(|e| match e {
+                    ServiceEvent::Saves(SavesEvent::Status(s)) if f(s) => Some(s.clone()),
+                    _ => None,
+                })
+            }
+
+            fn enable_saves(&self) -> PathBuf {
+                let root = self._dir.path().join("backups");
+                self.handle
+                    .send(ServiceCommand::SavesSetConfig(SavesConfig {
+                        enabled: true,
+                        backup_root: Some(root.clone()),
+                        ..SavesConfig::default()
+                    }));
+                self.saves_status(|s| s.manifest.state == ManifestState::Ready);
+                root
+            }
+
+            fn saves_dir(&self) -> PathBuf {
+                self._dir
+                    .path()
+                    .join("mock-saves/home/AppData/Roaming/StardewValley/Saves")
+            }
+        }
+
+        fn id(s: &str) -> GameId {
+            GameId(s.into())
+        }
+
+        #[test]
+        fn nothing_happens_until_the_user_switches_saves_on() {
+            let http = Arc::new(MockManifestHttp::new());
+            let rig = saves_rig(http.clone());
+            let st = rig.saves_status(|_| true);
+            assert!(!st.config.enabled);
+            assert_eq!(st.config.keep, 10);
+            rig.handle.send(ServiceCommand::SavesBackupNow(id(STARDEW)));
+            let kind = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::Error { kind, .. }) => Some(*kind),
+                _ => None,
+            });
+            assert_eq!(kind, SavesErrorKind::Disabled);
+            thread::sleep(Duration::from_millis(80));
+            assert!(http.requests().is_empty(), "no download while off");
+            assert!(!rig._dir.path().join("saves/manifest.yaml").exists());
+            assert!(!rig._dir.path().join("backups").exists());
+        }
+
+        #[test]
+        fn manifest_is_downloaded_once_filtered_and_checked_with_the_etag() {
+            let http = Arc::new(MockManifestHttp::new());
+            let rig = saves_rig(http.clone());
+            rig.handle.send(ServiceCommand::SavesSetConfig(SavesConfig {
+                enabled: true,
+                ..SavesConfig::default()
+            }));
+            let st = rig.saves_status(|s| s.manifest.state == ManifestState::Ready);
+            // Elden Ring, Stardew Valley, Disco Elysium, Hades II are in the mock library; the
+            // fifth manifest entry is not.
+            assert_eq!(st.manifest.matched_games, 4);
+            assert_eq!(st.manifest.entries, 4);
+            assert!(st.manifest.fetched_at.is_some());
+            let subset = rig.store.dir().join("saves/manifest-subset.json");
+            let text = std::fs::read_to_string(subset).unwrap();
+            assert!(text.contains("Stardew Valley") && !text.contains("Some Other Game"));
+            rig.handle.send(ServiceCommand::SavesUpdateManifest);
+            rig.saves_status(|s| s.manifest.state == ManifestState::Updating);
+            rig.saves_status(|s| s.manifest.state == ManifestState::Ready);
+            let reqs = http.requests();
+            assert_eq!(reqs.len(), 2, "{reqs:?}");
+            assert_eq!(reqs[0], None);
+            assert_eq!(reqs[1].as_deref(), Some("\"mock-1\""));
+            // The config is on disk for the next start.
+            let text = std::fs::read_to_string(rig.store.dir().join("saves/config.json")).unwrap();
+            assert!(text.contains("\"enabled\": true"), "{text}");
+        }
+
+        #[test]
+        fn backup_now_restore_and_rotation_through_the_service() {
+            let rig = saves_rig(Arc::new(MockManifestHttp::new()));
+            let root = rig.enable_saves();
+            rig.handle.send(ServiceCommand::SavesRefresh(id(STARDEW)));
+            let loc = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::Locations(l)) => Some(l.clone()),
+                _ => None,
+            });
+            assert!(loc.known);
+            assert_eq!(loc.files, 2);
+            assert!(loc.bytes > 0);
+            assert_eq!(loc.folders.len(), 1);
+            rig.handle.send(ServiceCommand::SavesBackupNow(id(STARDEW)));
+            let outcome = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::BackupDone { outcome, auto, .. }) => {
+                    assert!(!auto);
+                    Some(outcome.clone())
+                }
+                _ => None,
+            });
+            let BackupOutcome::Created(info) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(info.path.starts_with(root.join("steam_413150")));
+            // Same files: nothing new.
+            rig.handle.send(ServiceCommand::SavesBackupNow(id(STARDEW)));
+            let again = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::BackupDone { outcome, .. }) => {
+                    Some(outcome.clone())
+                }
+                _ => None,
+            });
+            assert_eq!(again, BackupOutcome::Unchanged);
+            let backups = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::Backups { backups, .. }) if backups.len() == 1 => {
+                    Some(backups.clone())
+                }
+                _ => None,
+            });
+            assert_eq!(backups[0].files, 2);
+            // List the files inside.
+            rig.handle.send(ServiceCommand::SavesInspect {
+                game: id(STARDEW),
+                backup: info.path.clone(),
+            });
+            let files = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::BackupContents { files, .. }) => {
+                    Some(files.clone())
+                }
+                _ => None,
+            });
+            assert_eq!(files.len(), 2);
+            // The game ruins its save; restore brings it back and keeps a before-restore copy.
+            let save = rig.saves_dir().join("Sunny_375123/Sunny_375123");
+            let good = std::fs::read(&save).unwrap();
+            std::fs::write(&save, b"corrupt").unwrap();
+            rig.handle.send(ServiceCommand::SavesRestore {
+                game: id(STARDEW),
+                backup: info.path.clone(),
+            });
+            let report = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::RestoreDone { report, .. }) => Some(report.clone()),
+                _ => None,
+            });
+            assert_eq!(report.restored.len(), 2);
+            assert!(report.failed.is_empty());
+            assert!(report.before_restore.is_some());
+            assert_eq!(std::fs::read(&save).unwrap(), good);
+            // Keep only 2: more edits and backups rotate the oldest away.
+            rig.handle.send(ServiceCommand::SavesSetConfig(SavesConfig {
+                enabled: true,
+                backup_root: Some(root.clone()),
+                keep: 2,
+                ..SavesConfig::default()
+            }));
+            for i in 0..3u8 {
+                std::fs::write(&save, [i; 40]).unwrap();
+                rig.clock.store(2000 + u64::from(i) * 10, Ordering::SeqCst);
+                rig.handle.send(ServiceCommand::SavesBackupNow(id(STARDEW)));
+                rig.wait(|e| {
+                    matches!(
+                        e,
+                        ServiceEvent::Saves(SavesEvent::BackupDone {
+                            outcome: BackupOutcome::Created(_),
+                            ..
+                        })
+                    )
+                    .then_some(())
+                });
+            }
+            let zips: Vec<_> = std::fs::read_dir(root.join("steam_413150"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.contains("before-restore"))
+                .collect();
+            assert_eq!(zips.len(), 2, "{zips:?}");
+        }
+
+        #[test]
+        fn restore_is_refused_while_the_game_runs_and_for_foreign_zips() {
+            let rig = saves_rig(Arc::new(MockManifestHttp::new()));
+            rig.enable_saves();
+            rig.handle.send(ServiceCommand::SavesBackupNow(id(STARDEW)));
+            let BackupOutcome::Created(info) = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::BackupDone { outcome, .. }) => {
+                    Some(outcome.clone())
+                }
+                _ => None,
+            }) else {
+                panic!()
+            };
+            rig.handle.send(ServiceCommand::Launch(id(STARDEW)));
+            rig.wait(|e| matches!(e, ServiceEvent::Running(r) if !r.is_empty()).then_some(()));
+            let save = rig.saves_dir().join("Sunny_375123/Sunny_375123");
+            std::fs::write(&save, b"newer").unwrap();
+            rig.handle.send(ServiceCommand::SavesRestore {
+                game: id(STARDEW),
+                backup: info.path.clone(),
+            });
+            let kind = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::Error { kind, .. }) => Some(*kind),
+                _ => None,
+            });
+            assert_eq!(kind, SavesErrorKind::GameRunning);
+            assert_eq!(std::fs::read(&save).unwrap(), b"newer");
+            // A backup of another game is refused as unsafe.
+            rig.platform.stop_all();
+            rig.wait(|e| matches!(e, ServiceEvent::Running(r) if r.is_empty()).then_some(()));
+            rig.handle.send(ServiceCommand::SavesRestore {
+                game: id("steam:1245620"),
+                backup: info.path.clone(),
+            });
+            let kind = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::Error { kind, .. }) => Some(*kind),
+                _ => None,
+            });
+            assert_eq!(kind, SavesErrorKind::Unsafe);
+            assert_eq!(std::fs::read(&save).unwrap(), b"newer");
+        }
+
+        #[test]
+        fn a_game_that_stopped_is_backed_up_fifteen_seconds_later() {
+            let rig = saves_rig(Arc::new(MockManifestHttp::new()));
+            rig.enable_saves();
+            rig.handle.send(ServiceCommand::Launch(id(STARDEW)));
+            rig.wait(|e| matches!(e, ServiceEvent::Running(r) if !r.is_empty()).then_some(()));
+            rig.clock.store(1100, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(60));
+            rig.platform.stop_all();
+            rig.wait(|e| matches!(e, ServiceEvent::SessionRecorded(_)).then_some(()));
+            // 10 seconds on: not yet.
+            rig.clock.store(1110, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(80));
+            assert!(
+                rig.rx
+                    .try_iter()
+                    .all(|e| !matches!(e, ServiceEvent::Saves(SavesEvent::BackupDone { .. })))
+            );
+            rig.clock.store(1130, Ordering::SeqCst);
+            let (outcome, auto) = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::BackupDone { outcome, auto, .. }) => {
+                    Some((outcome.clone(), *auto))
+                }
+                _ => None,
+            });
+            assert!(auto);
+            assert!(matches!(outcome, BackupOutcome::Created(_)));
+        }
+
+        #[test]
+        fn a_game_switched_off_is_not_backed_up_and_hades_has_no_files_yet() {
+            let rig = saves_rig(Arc::new(MockManifestHttp::new()));
+            let root = rig.enable_saves();
+            rig.handle.send(ServiceCommand::SavesSetConfig(SavesConfig {
+                enabled: true,
+                backup_root: Some(root),
+                disabled: [STARDEW.to_string()].into(),
+                ..SavesConfig::default()
+            }));
+            rig.handle.send(ServiceCommand::SavesBackupNow(id(STARDEW)));
+            let kind = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::Error { kind, .. }) => Some(*kind),
+                _ => None,
+            });
+            assert_eq!(kind, SavesErrorKind::Disabled);
+            rig.handle.send(ServiceCommand::SavesBackupNow(id(HADES)));
+            let outcome = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::BackupDone { outcome, .. }) => {
+                    Some(outcome.clone())
+                }
+                _ => None,
+            });
+            assert_eq!(outcome, BackupOutcome::NothingToBackUp);
+            rig.handle
+                .send(ServiceCommand::SavesBackupNow(id("steam:1")));
+            let kind = rig.wait(|e| match e {
+                ServiceEvent::Saves(SavesEvent::Error { kind, .. }) => Some(*kind),
+                _ => None,
+            });
+            assert_eq!(kind, SavesErrorKind::UnknownGame);
+        }
     }
 }

@@ -13,6 +13,9 @@ dirs = "6"
 log = "0.4.35"
 # MD5 for the HoYoLAB request signature (RustCrypto, MIT OR Apache-2.0, already in the lock file).
 md-5 = "0.10.6"
+# Save backups: Ludusavi manifest parsing (saphyr, MIT OR Apache-2.0) and the backup zips (zip, MIT).
+saphyr = { version = "0.4.1", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Covers are fetched over HTTPS. Off Windows ureq keeps its default (rustls); on Windows it uses
 # Schannel through native-tls: no C crypto library to build, OS trust store, and the crate still

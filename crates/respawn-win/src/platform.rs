@@ -10,6 +10,7 @@ use respawn_core::gacha::GachaGame;
 use respawn_core::gamemode::SystemBackend;
 use respawn_core::model::Launch;
 use respawn_core::platform::{Platform, PlatformError};
+use respawn_core::saves::SaveEnv;
 use respawn_core::scan::ScanOutcome;
 use respawn_core::scan::battlenet::{client_exe_from_entries, scan_battlenet};
 use respawn_core::scan::epic::scan_epic;
@@ -138,6 +139,18 @@ impl Platform for WinPlatform {
         Arc::new(crate::secret::DpapiStore::new(
             self.data_dir().join("hoyolab.bin"),
         ))
+    }
+
+    /// Known folders from the shell and the Steam folder from the registry.
+    fn saves_env(&self) -> SaveEnv {
+        #[cfg(windows)]
+        {
+            crate::shell::saves_env()
+        }
+        #[cfg(not(windows))]
+        {
+            SaveEnv::from_system()
+        }
     }
 
     fn data_dir(&self) -> PathBuf {

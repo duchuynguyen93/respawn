@@ -14,6 +14,8 @@ use crate::hoyolab::{HoyoHttp, MemorySecretStore, MockHoyoHttp, SecretStore, moc
 use crate::model::{Cover, Game, GameId, Launch, Source};
 use crate::platform::{Platform, PlatformError};
 use crate::playtime::Session;
+use crate::saves::mock::MockManifestHttp;
+use crate::saves::{ManifestHttp, SaveEnv};
 use crate::scan::ScanOutcome;
 use crate::store::{Settings, Store};
 use crate::watch::ProcInfo;
@@ -240,6 +242,8 @@ pub struct MockPlatform {
     gacha_http: Arc<dyn GachaHttp>,
     hoyolab_http: Arc<dyn HoyoHttp>,
     hoyolab_secrets: Arc<dyn SecretStore>,
+    saves_http: Arc<dyn ManifestHttp>,
+    saves_env: Mutex<Option<SaveEnv>>,
 }
 
 impl Default for MockPlatform {
@@ -271,6 +275,8 @@ impl MockPlatform {
             gacha_http: Arc::new(NoNet),
             hoyolab_http: Arc::new(MockHoyoHttp::new()),
             hoyolab_secrets: Arc::new(MemorySecretStore::with(mock_cookie())),
+            saves_http: Arc::new(MockManifestHttp::new()),
+            saves_env: Mutex::new(None),
         }
     }
 
@@ -302,6 +308,18 @@ impl MockPlatform {
     /// Answer HoYoLAB requests with `http` instead of the built-in fake account (tests).
     pub fn with_hoyolab_http(mut self, http: Arc<dyn HoyoHttp>) -> Self {
         self.hoyolab_http = http;
+        self
+    }
+
+    /// Use these folders for save paths instead of the fake ones under `<data dir>/mock-saves`.
+    pub fn with_saves_env(mut self, env: SaveEnv) -> Self {
+        self.saves_env = Mutex::new(Some(env));
+        self
+    }
+
+    /// Answer manifest downloads with `http` instead of the built-in fake manifest (tests).
+    pub fn with_saves_http(mut self, http: Arc<dyn ManifestHttp>) -> Self {
+        self.saves_http = http;
         self
     }
 
@@ -474,6 +492,19 @@ impl Platform for MockPlatform {
         } else {
             Vec::new()
         }
+    }
+
+    /// Fake folders with a few fake saves, made on first use under `<data dir>/mock-saves`.
+    fn saves_env(&self) -> SaveEnv {
+        self.saves_env
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| crate::saves::mock::seed(&self.data_dir.join("mock-saves")))
+            .clone()
+    }
+
+    fn saves_http(&self) -> Arc<dyn ManifestHttp> {
+        self.saves_http.clone()
     }
 
     fn data_dir(&self) -> PathBuf {

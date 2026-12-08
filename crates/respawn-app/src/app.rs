@@ -838,6 +838,7 @@ impl RespawnApp {
             ServiceEvent::System(state) => self.sys = state,
             ServiceEvent::Gacha(e) => self.handle_gacha(e),
             ServiceEvent::Hoyolab(e) => self.handle_hoyolab(e),
+            ServiceEvent::Saves(_) => {}
             ServiceEvent::Warning(w) => {
                 self.warnings.push(w);
                 let extra = self.warnings.len().saturating_sub(WARNINGS_KEPT);

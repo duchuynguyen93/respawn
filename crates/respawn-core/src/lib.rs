@@ -13,6 +13,7 @@ pub mod model;
 pub mod pathutil;
 pub mod platform;
 pub mod playtime;
+pub mod saves;
 pub mod scan;
 pub mod service;
 pub mod store;

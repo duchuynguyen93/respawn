@@ -8,6 +8,7 @@ use crate::gacha::{Archive, GachaGame, GachaHttp, UreqHttp};
 use crate::gamemode::{NullSystem, SystemBackend};
 use crate::hoyolab::{HoyoHttp, MemorySecretStore, SecretStore, UreqHoyo};
 use crate::model::Launch;
+use crate::saves::{ManifestHttp, SaveEnv, UreqManifestHttp};
 use crate::scan::ScanOutcome;
 use crate::store::Settings;
 use crate::watch::ProcInfo;
@@ -56,6 +57,15 @@ pub trait Platform: Send + Sync {
     /// memory only; Windows encrypts it with DPAPI.
     fn hoyolab_secrets(&self) -> Arc<dyn SecretStore> {
         MemorySecretStore::shared()
+    }
+    /// The folders save paths are made from (Documents, AppData, Steam...). The default asks
+    /// the `dirs` crate; Windows adds the Steam folder and the folders `dirs` lacks.
+    fn saves_env(&self) -> SaveEnv {
+        SaveEnv::from_system()
+    }
+    /// The client that downloads the Ludusavi manifest.
+    fn saves_http(&self) -> Arc<dyn ManifestHttp> {
+        Arc::new(UreqManifestHttp::new())
     }
     fn data_dir(&self) -> PathBuf;
     /// Local time zone offset east of UTC, used to cut play-time days.

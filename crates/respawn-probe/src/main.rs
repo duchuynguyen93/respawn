@@ -11,13 +11,18 @@
 //! respawn-probe --hoyolab-test       also ask HoYoLAB (accounts, real-time note, check-in status;
 //!                                    never signs in) with each request variant, cookie from the
 //!                                    environment variable RESPAWN_HOYOLAB_COOKIE (not stored)
+//! respawn-probe --saves-test [file] also look up where the library's games keep their saves
+//!                                    (Ludusavi manifest, downloaded into a `respawn-probe-saves`
+//!                                    folder next to the exe, or read from `file`; with no games
+//!                                    found the mock library is used). Prints the manifest parse
+//!                                    time, the paths, file counts and sizes found; copies nothing
 //! ```
 //! Writes `respawn-probe-<unix time>.txt` next to the exe and prints the same text. User names
 //! in paths are replaced with `<user>`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use respawn_core::audio::{AudioAction, AudioBackend, AudioState, Flow};
 use respawn_core::gacha::locate::{InstallSource, Sources};
@@ -872,6 +877,90 @@ fn hoyolab_test(r: &mut Report, now: u64) {
     }
 }
 
+fn saves_test(
+    r: &mut Report,
+    platform: &WinPlatform,
+    games: &[Game],
+    file: Option<&Path>,
+    now: u64,
+) {
+    use respawn_core::mock::MockPlatform;
+    use respawn_core::saves::manifest::{LibraryKey, MANIFEST_URL, filter_file};
+    use respawn_core::saves::resolve::{patterns_for, scan};
+    use respawn_core::saves::{ManifestHttp, SavesConfig, UreqManifestHttp};
+
+    r.section("Save locations (Ludusavi manifest)");
+    let mock_games;
+    let games = if games.is_empty() {
+        r.line("no games found here: using the mock library");
+        mock_games = MockPlatform::new().games().to_vec();
+        &mock_games[..]
+    } else {
+        games
+    };
+    let manifest = match file {
+        Some(f) => f.to_path_buf(),
+        None => {
+            let dir = output_path(now).with_file_name("respawn-probe-saves");
+            let _ = std::fs::create_dir_all(&dir);
+            let dest = dir.join("manifest.yaml");
+            let started = Instant::now();
+            match UreqManifestHttp::new().download(MANIFEST_URL, None, &dest) {
+                Ok(_) => r.line(format!(
+                    "downloaded {} in {:.1} s",
+                    display(&dest),
+                    started.elapsed().as_secs_f32()
+                )),
+                Err(e) => {
+                    r.line(format!("download failed: {e}"));
+                    return;
+                }
+            }
+            dest
+        }
+    };
+    let keys: Vec<LibraryKey> = games.iter().map(LibraryKey::of).collect();
+    let started = Instant::now();
+    let subset = match filter_file(&manifest, &keys) {
+        Ok(s) => s,
+        Err(e) => return r.line(format!("cannot read the manifest: {e}")),
+    };
+    r.line(format!(
+        "{}: {} bytes, filtered for {} games in {:.2} s, {} entries kept",
+        display(&manifest),
+        std::fs::metadata(&manifest).map_or(0, |m| m.len()),
+        games.len(),
+        started.elapsed().as_secs_f32(),
+        subset.entries.len()
+    ));
+    let mut env = platform.saves_env();
+    env.steam_root = env.steam_root.or_else(locate::steam_root);
+    let config = SavesConfig::default();
+    for g in games.iter().take(GAMES_LISTED_PER_SOURCE * 3) {
+        let entries = subset.entries_for(g);
+        if entries.is_empty() {
+            r.line(format!("{}: no entry in the manifest", g.title));
+            continue;
+        }
+        let patterns = patterns_for(g, &entries, &config, &env);
+        let sc = scan(&patterns, g.install_dir.as_deref());
+        r.line(format!(
+            "{}: {} path(s), {} file(s), {} KB{}",
+            g.title,
+            patterns.len(),
+            sc.files.len(),
+            sc.total_bytes / 1024,
+            if sc.over_limit { " (TOO LARGE)" } else { "" }
+        ));
+        for p in patterns.iter().take(6) {
+            r.line(format!("    {}", display(Path::new(p))));
+        }
+        for w in &sc.warnings {
+            r.line(format!("    warning: {w}"));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Args {
     set_default: Option<String>,
@@ -879,6 +968,8 @@ struct Args {
     power: Option<String>,
     gacha_sync: Option<String>,
     hoyolab_test: bool,
+    /// `Some(None)`: download; `Some(Some(file))`: use the file.
+    saves_test: Option<Option<PathBuf>>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -909,9 +1000,14 @@ fn parse_args() -> Result<Args, String> {
                 out.gacha_sync = Some(key);
             }
             "--hoyolab-test" => out.hoyolab_test = true,
+            "--saves-test" => {
+                // An optional file name follows.
+                let file = args.next().map(PathBuf::from);
+                out.saves_test = Some(file);
+            }
             "-h" | "--help" => {
                 println!(
-                    "respawn-probe [--set-default <audio device id>] [--hdr <display id> on|off] [--power <plan guid>] [--gacha-sync hk4e|hkrpg|nap] [--hoyolab-test]"
+                    "respawn-probe [--set-default <audio device id>] [--hdr <display id> on|off] [--power <plan guid>] [--gacha-sync hk4e|hkrpg|nap] [--hoyolab-test] [--saves-test [manifest.yaml]]"
                 );
                 std::process::exit(0);
             }
@@ -967,6 +1063,9 @@ fn main() {
     }
     if args.hoyolab_test {
         hoyolab_test(&mut r, stamp);
+    }
+    if let Some(file) = &args.saves_test {
+        saves_test(&mut r, &platform, &games, file.as_deref(), stamp);
     }
     if let Some(id) = args.set_default {
         set_default_roundtrip(&mut r, audio.as_mut(), &id);
