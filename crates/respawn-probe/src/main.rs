@@ -6,6 +6,8 @@
 //! respawn-probe --set-default <id>   also switch the default audio device, then switch back
 //! respawn-probe --hdr <id> on|off    also set HDR on a display (id from the list), then restore
 //! respawn-probe --power <guid>       also activate a power plan, then restore
+//! respawn-probe --gacha-sync <game>  also run one Gacha history sync (hk4e, hkrpg or nap) into
+//!                                    a `respawn-probe-gacha` folder next to the exe
 //! ```
 //! Writes `respawn-probe-<unix time>.txt` next to the exe and prints the same text. User names
 //! in paths are replaced with `<user>`.
@@ -15,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use respawn_core::audio::{AudioAction, AudioBackend, AudioState, Flow};
+use respawn_core::gacha::locate::{InstallSource, Sources};
+use respawn_core::gacha::{self, GAMES, GachaGame, GachaStore, UreqHttp};
 use respawn_core::gamemode::{SysAction, SysState, SystemBackend};
 use respawn_core::model::{Game, Source};
 use respawn_core::pathutil::{is_within, path_components};
@@ -42,7 +46,8 @@ struct Report {
 
 impl Report {
     fn line(&mut self, s: impl AsRef<str>) {
-        let clean = redact::user_name(s.as_ref());
+        // The history URL carries a secret: nothing leaves this function with an authkey in it.
+        let clean = redact::user_name(&gacha::redact(s.as_ref()));
         println!("{clean}");
         let _ = writeln!(self.text, "{clean}");
     }
@@ -535,6 +540,238 @@ fn power_roundtrip(r: &mut Report, sys: &mut dyn SystemBackend, guid: &str) {
     }
 }
 
+fn mtime_text(secs: u64, now: u64) -> String {
+    format!("{secs} ({} s ago)", now.saturating_sub(secs))
+}
+
+/// Folder of the game as Gacha detection would find it, with what each source says.
+fn gacha_install(
+    r: &mut Report,
+    game: &GachaGame,
+    games: &[Game],
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    r.line("registry strings that look like paths:");
+    let dump = locate::gacha_registry_dump(game);
+    if dump.is_empty() {
+        r.line("  (none)");
+    }
+    for l in &dump {
+        r.line(format!("  {l}"));
+    }
+    let hints = locate::gacha_install_hints(game);
+    r.line(format!("hints for the folder search: {}", hints.len()));
+    for h in &hints {
+        r.line(format!("  {}", display(h)));
+    }
+
+    // Player.log: which lines name the game folder.
+    match home {
+        None => r.line("no home folder: Player.log not checked"),
+        Some(home) => {
+            for f in gacha::locate::log_files(home, game) {
+                match std::fs::File::open(&f) {
+                    Err(_) => r.line(format!("log {}: not there", display(&f))),
+                    Ok(_) => {
+                        let text = std::fs::read(&f)
+                            .map(|b| {
+                                String::from_utf8_lossy(&b[..b.len().min(1 << 20)]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        let hit = text
+                            .lines()
+                            .filter(|l| {
+                                l.to_ascii_lowercase()
+                                    .contains(&game.data_dir.to_ascii_lowercase())
+                            })
+                            .take(2)
+                            .collect::<Vec<_>>();
+                        r.line(format!(
+                            "log {}: {} matching line(s)",
+                            display(&f),
+                            hit.len()
+                        ));
+                        for l in hit {
+                            r.line(format!("  | {}", l.trim()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let library: Vec<PathBuf> = games
+        .iter()
+        .filter_map(|g| {
+            let by_exe = g
+                .exe
+                .as_deref()
+                .filter(|e| {
+                    e.file_name()
+                        .is_some_and(|n| game.is_game_exe(&n.to_string_lossy()))
+                })
+                .and_then(|e| e.parent());
+            by_exe.map(Path::to_path_buf).or_else(|| {
+                g.install_dir
+                    .clone()
+                    .filter(|d| d.join(game.data_dir).is_dir())
+            })
+        })
+        .collect();
+    r.line(format!(
+        "library games with this exe or data folder: {}",
+        library.len()
+    ));
+    let found = gacha::locate::discover(
+        game,
+        &Sources {
+            user_dir: None,
+            library: &library,
+            hints: &hints,
+            home,
+        },
+    );
+    match &found {
+        Some((dir, src)) => {
+            let how = match src {
+                InstallSource::User => "user",
+                InstallSource::Library => "library",
+                InstallSource::Registry => "registry",
+                InstallSource::PlayerLog => "Player.log",
+            };
+            r.line(format!("install dir: {} (from {how})", display(dir)));
+        }
+        None => r.line("install dir: not found"),
+    }
+    found.map(|(d, _)| d)
+}
+
+/// The newest history URL of a game, described without its secret.
+fn gacha_url(
+    r: &mut Report,
+    game: &GachaGame,
+    install: &Path,
+    now: u64,
+) -> Option<gacha::GachaUrl> {
+    let files = gacha::locate::webcache_files(install, game);
+    r.line(format!("webCaches data_2 files: {}", files.len()));
+    for (f, t) in &files {
+        r.line(format!("  {}  mtime {}", display(f), mtime_text(*t, now)));
+    }
+    let (newest, _) = gacha::locate::newest_data2(install, game)?;
+    match gacha::locate::read_url(&newest, game) {
+        Err(e) => {
+            r.line(format!("cannot read {}: {e}", display(&newest)));
+            None
+        }
+        Ok(None) => {
+            r.line("history URL: not in the newest file (open the history page in the game)");
+            None
+        }
+        Ok(Some(url)) => {
+            r.line(format!("history URL: found, host {}", url.host()));
+            for k in ["lang", "game_biz", "region", "authkey_ver"] {
+                if let Some(v) = url.param(k) {
+                    r.line(format!("  {k}={v}"));
+                }
+            }
+            r.line("  authkey: present (not printed)");
+            Some(url)
+        }
+    }
+}
+
+fn report_gacha(
+    r: &mut Report,
+    games: &[Game],
+    now: u64,
+) -> Vec<(&'static GachaGame, Option<PathBuf>)> {
+    r.section("Gacha");
+    let home = dirs::home_dir();
+    let mut out = Vec::new();
+    for game in GAMES {
+        r.line("");
+        r.line(format!("-- {} ({}) --", game.name, game.key));
+        let install = gacha_install(r, game, games, home.as_deref());
+        if let Some(dir) = &install {
+            gacha_url(r, game, dir, now);
+        }
+        out.push((game, install));
+    }
+    out
+}
+
+/// One real sync into `<exe dir>/respawn-probe-gacha`, then what ended up there.
+fn gacha_sync(r: &mut Report, game: &GachaGame, install: Option<&Path>, now: u64) {
+    r.section(&format!("Gacha sync: {}", game.key));
+    let Some(install) = install else {
+        r.line("no install folder: nothing to sync");
+        return;
+    };
+    let mut quiet = Report::default();
+    let Some(url) = gacha_url(&mut quiet, game, install, now) else {
+        r.line("no history URL in the cache: open the history page in the game, then run again");
+        return;
+    };
+    let dir = output_path(0).parent().map_or_else(
+        || PathBuf::from("respawn-probe-gacha"),
+        |p| p.join("respawn-probe-gacha"),
+    );
+    let store = GachaStore::new(&dir);
+    r.line(format!("history is stored in {}", display(store.dir())));
+    let http = UreqHttp::new();
+    let report = gacha::sync_once(
+        &http,
+        &store,
+        game,
+        &url,
+        Some(gacha::client::DEFAULT_LANG),
+        &mut |code, page| {
+            println!("  banner {code} page {page}");
+            true
+        },
+    );
+    r.line(format!("outcome: {:?}", report.outcome));
+    r.line(format!("uid: {}", report.uid.as_deref().unwrap_or("-")));
+    for b in &report.banners {
+        r.line(format!(
+            "  banner {}: {} new{}",
+            b.code,
+            b.added,
+            b.error
+                .as_ref()
+                .map_or(String::new(), |e| format!(" (error: {e})"))
+        ));
+    }
+    r.line(format!("new in total: {}", report.added));
+    let Some(uid) = report.uid else {
+        return;
+    };
+    let Some(archive) = store.load(game.key, &uid) else {
+        return;
+    };
+    r.line(format!(
+        "stored: {} pulls, timezone {}",
+        archive.items.len(),
+        archive.timezone
+    ));
+    for s in gacha::compute(game, &archive.items) {
+        r.line(format!(
+            "  {}: {} pulls, 5*={} 4*={} pity {}/{} avg {} 50-50 {}W/{}L/{}G",
+            s.name_key,
+            s.total,
+            s.five,
+            s.four,
+            s.pity5,
+            s.hard_pity_5,
+            s.avg_pulls_5.map_or("-".into(), |a| format!("{a:.1}")),
+            s.won,
+            s.lost,
+            s.guaranteed
+        ));
+    }
+}
+
 fn output_path(stamp: u64) -> PathBuf {
     let name = format!("respawn-probe-{stamp}.txt");
     std::env::current_exe()
@@ -548,6 +785,7 @@ struct Args {
     set_default: Option<String>,
     hdr: Option<(String, bool)>,
     power: Option<String>,
+    gacha_sync: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -570,9 +808,16 @@ fn parse_args() -> Result<Args, String> {
             "--power" => {
                 out.power = Some(args.next().ok_or("--power needs a plan GUID")?);
             }
+            "--gacha-sync" => {
+                let key = args.next().ok_or("--gacha-sync needs hk4e, hkrpg or nap")?;
+                if gacha::game_by_key(&key).is_none() {
+                    return Err(format!("unknown Gacha game {key}: use hk4e, hkrpg or nap"));
+                }
+                out.gacha_sync = Some(key);
+            }
             "-h" | "--help" => {
                 println!(
-                    "respawn-probe [--set-default <audio device id>] [--hdr <display id> on|off] [--power <plan guid>]"
+                    "respawn-probe [--set-default <audio device id>] [--hdr <display id> on|off] [--power <plan guid>] [--gacha-sync hk4e|hkrpg|nap]"
                 );
                 std::process::exit(0);
             }
@@ -620,6 +865,12 @@ fn main() {
     report_power(&mut r, state.as_ref());
     report_displays(&mut r);
     report_windows(&mut r, state.as_ref());
+    let gacha_found = report_gacha(&mut r, &games, stamp);
+    if let Some(key) = &args.gacha_sync
+        && let Some((game, install)) = gacha_found.iter().find(|(g, _)| g.key == key)
+    {
+        gacha_sync(&mut r, game, install.as_deref(), stamp);
+    }
     if let Some(id) = args.set_default {
         set_default_roundtrip(&mut r, audio.as_mut(), &id);
     }

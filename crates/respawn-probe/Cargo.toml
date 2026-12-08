@@ -8,3 +8,4 @@ authors.workspace = true
 [dependencies]
 respawn-core = { path = "../respawn-core" }
 respawn-win = { path = "../respawn-win" }
+dirs = "6"

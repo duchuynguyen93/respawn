@@ -782,6 +782,8 @@ impl RespawnApp {
                 self.gm_manual = active && manual;
             }
             ServiceEvent::System(state) => self.sys = state,
+            // The Gacha page (M3 UI) takes these over.
+            ServiceEvent::Gacha(_) => {}
             ServiceEvent::Warning(w) => {
                 self.warnings.push(w);
                 let extra = self.warnings.len().saturating_sub(WARNINGS_KEPT);

@@ -9,6 +9,7 @@
 //! with `SetGameMode` / `SetMeta`.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::audio::{
     AudioAction, AudioBackend, AudioProfile, AudioState, Flow, ProfileEngine, RestorePoint, Trigger,
 };
+use crate::gacha::{GachaEvent, GachaHub};
 use crate::gamemode::{
     GameModeConfig, GameModeEngine, GameModeRestore, Protect, SysAction, SysState, SystemBackend,
     game_mode_wanted,
@@ -89,6 +91,17 @@ pub enum ServiceCommand {
         flow: Flow,
     },
     RefreshAudio,
+    /// Gacha: look for the game folder and the history URL again and sync, even if the key was
+    /// used before. Answered by `ServiceEvent::Gacha`. The argument is `GachaGame::key`.
+    GachaSync(&'static str),
+    /// Gacha: the user picked the game folder (`None` forgets the choice).
+    GachaSetInstallDir {
+        game: &'static str,
+        dir: Option<PathBuf>,
+    },
+    /// Gacha: find every game again (when the page opens); syncs games with a new key and sends
+    /// a `GachaEvent::Status` for each game.
+    GachaRefresh,
     /// Ends running sessions, undoes active profiles, stops the thread.
     Shutdown,
 }
@@ -109,6 +122,8 @@ pub enum ServiceEvent {
     },
     /// Power plans, displays and the apps with a window (one per exe name).
     System(SysState),
+    /// Wish history: status of a game, new pulls stored, tray reminder.
+    Gacha(GachaEvent),
     Warning(String),
 }
 
@@ -194,6 +209,7 @@ struct Worker {
     last_audio_error: Option<String>,
     last_restore: Option<RestorePoint>,
     poll_now: bool,
+    gacha: GachaHub,
 }
 
 fn flatten(scans: &[ScanOutcome]) -> Vec<Game> {
@@ -216,6 +232,15 @@ impl Worker {
         let meta = store.load_meta();
         let gm_config = store.load_game_mode();
         let tracker = Tracker::new(config.debounce_polls, config.min_session_secs);
+        let gacha_events = events.clone();
+        let gacha = GachaHub::new(
+            platform.clone(),
+            store.dir(),
+            config.clock.clone(),
+            move |e| {
+                let _ = gacha_events.send(ServiceEvent::Gacha(e));
+            },
+        );
         Worker {
             platform,
             store,
@@ -242,6 +267,7 @@ impl Worker {
             last_audio_error: None,
             last_restore: None,
             poll_now: false,
+            gacha,
         }
     }
 
@@ -265,6 +291,7 @@ impl Worker {
         self.recover_game_mode();
         self.update_watch_names();
         self.rescan();
+        self.gacha.refresh_all(&self.games);
         let mut next_poll = Instant::now();
         loop {
             if self.poll_now {
@@ -424,6 +451,11 @@ impl Worker {
                 self.last_audio = None;
                 self.publish_audio();
             }
+            ServiceCommand::GachaSync(game) => self.gacha.sync_now(game, &self.games),
+            ServiceCommand::GachaSetInstallDir { game, dir } => {
+                self.gacha.set_install_dir(game, dir, &self.games);
+            }
+            ServiceCommand::GachaRefresh => self.gacha.refresh_all(&self.games),
             ServiceCommand::Shutdown => {}
         }
     }
@@ -441,6 +473,7 @@ impl Worker {
     fn poll(&mut self) {
         let now = (self.config.clock)();
         let procs = self.platform.processes();
+        self.gacha.poll(now, &procs, &self.games);
         for ev in self.tracker.feed(now, &procs, &self.games) {
             match ev {
                 WatchEvent::Started { .. } => {}
@@ -694,6 +727,7 @@ impl Worker {
             self.apply(&actions);
         }
         self.store.clear_restore_point();
+        self.gacha.shutdown();
     }
 }
 
@@ -1168,5 +1202,79 @@ mod tests {
             _ => None,
         });
         assert!(!w.contains("unknown game"), "{w}");
+    }
+    #[test]
+    fn mock_platform_seeds_gacha_history_and_reports_each_game() {
+        let rig = rig_with(|_, _| {});
+        let mut seen = std::collections::HashSet::new();
+        rig.wait(|e| {
+            if let ServiceEvent::Gacha(crate::gacha::GachaEvent::Status(s)) = e {
+                assert_eq!(s.uids.len(), 1, "{}", s.game);
+                assert!(s.last_ok.is_some());
+                seen.insert(s.game);
+            }
+            (seen.len() == 3).then_some(())
+        });
+        let store = crate::gacha::GachaStore::new(rig.store.dir());
+        for g in crate::gacha::GAMES {
+            let uid = store.uids(g.key).remove(0);
+            assert!(store.load(g.key, &uid).unwrap().items.len() >= 300);
+        }
+    }
+
+    #[test]
+    fn gacha_sync_command_pulls_history_and_announces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = crate::gacha::game_by_key("nap").unwrap();
+        let install = dir.path().join("ZenlessZoneZero Game");
+        let cache = install
+            .join(game.data_dir)
+            .join("webCaches/2.0/Cache/Cache_Data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("data_2"),
+            "\0https://gs.hoyoverse.com/nap/event/e20230424gacha/index.html?authkey=SECRET&lang=en#/log\0",
+        )
+        .unwrap();
+        let server = Arc::new(
+            crate::gacha::testutil::FakeServer::new("1500000001").with(
+                2,
+                (1..=25)
+                    .map(|i| crate::gacha::testutil::item(i, 2, 3))
+                    .collect(),
+            ),
+        );
+        let platform = Arc::new(
+            MockPlatform::new()
+                .with_data_dir(dir.path())
+                .without_gacha_seed()
+                .with_gacha_install("nap", install)
+                .with_gacha_http(server),
+        );
+        let store = Store::new(dir.path());
+        let config = ServiceConfig {
+            poll_interval: Some(Duration::from_millis(5)),
+            ..ServiceConfig::default()
+        };
+        let (handle, rx) = Service::spawn(platform, store.clone(), config);
+        handle.send(ServiceCommand::GachaSync("nap"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (uid, added) = loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(ServiceEvent::Gacha(crate::gacha::GachaEvent::Updated {
+                    game: "nap",
+                    uid,
+                    added,
+                })) => break (uid, added),
+                Ok(ev) => assert!(!format!("{ev:?}").contains("SECRET")),
+                Err(_) => panic!("no Gacha update"),
+            }
+        };
+        assert_eq!((uid.as_str(), added), ("1500000001", 25));
+        let archive = crate::gacha::GachaStore::new(store.dir())
+            .load("nap", "1500000001")
+            .unwrap();
+        assert_eq!(archive.items.len(), 25);
+        handle.shutdown();
     }
 }

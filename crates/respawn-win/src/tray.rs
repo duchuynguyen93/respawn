@@ -27,6 +27,19 @@ pub enum TrayCommand {
     SetLabels { open: String, quit: String },
     /// Takes the icon out of the notification area; the thread keeps running.
     Remove,
+    /// A balloon / toast from the tray icon (`NIF_INFO`). The title is cut to 63 and the body
+    /// to 255 UTF-16 units. Ignored while the icon is not in the notification area.
+    Notify { title: String, body: String },
+}
+
+/// `s` as UTF-16, at most `max` units, never ending in half a surrogate pair.
+#[cfg(any(windows, test))]
+pub(crate) fn clip_utf16(s: &str, max: usize) -> Vec<u16> {
+    let mut units: Vec<u16> = s.encode_utf16().take(max).collect();
+    if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+        units.pop();
+    }
+    units
 }
 
 /// Tooltip text: `Respawn`, or `Respawn · Playing <title>`.
@@ -89,8 +102,8 @@ mod imp {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-        Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -223,6 +236,37 @@ mod imp {
         nid
     }
 
+    /// Balloon text limits of `NOTIFYICONDATAW` (including the terminating NUL).
+    const INFO_TITLE_MAX: usize = 64;
+    const INFO_BODY_MAX: usize = 256;
+
+    fn notify(hwnd: HWND, title: &str, body: &str) {
+        if !ADDED.with(Cell::get) {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (i, u) in clip_utf16(title, INFO_TITLE_MAX - 1)
+            .into_iter()
+            .enumerate()
+        {
+            nid.szInfoTitle[i] = u;
+        }
+        for (i, u) in clip_utf16(body, INFO_BODY_MAX - 1).into_iter().enumerate() {
+            nid.szInfo[i] = u;
+        }
+        // SAFETY: `nid` is fully initialised and outlives the call.
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+            log::debug!("tray: notification failed");
+        }
+    }
+
     fn add_icon(hwnd: HWND) -> bool {
         let nid = icon_data(hwnd);
         // SAFETY: `nid` is fully initialised and outlives the call.
@@ -289,6 +333,7 @@ mod imp {
                 TrayCommand::SetLabels { open, quit } => {
                     LABELS.with(|l| *l.borrow_mut() = (open, quit));
                 }
+                TrayCommand::Notify { title, body } => notify(hwnd, &title, &body),
                 TrayCommand::Remove => {
                     REMOVED.with(|r| r.set(true));
                     // SAFETY: plain FFI call on our own window.
@@ -503,6 +548,20 @@ mod tests {
         assert_eq!(tooltip(None), "Respawn");
         assert_eq!(tooltip(Some("  ")), "Respawn");
         assert_eq!(tooltip(Some("Hades II")), "Respawn \u{b7} Playing Hades II");
+    }
+
+    #[test]
+    fn notification_text_is_clipped_on_a_code_point() {
+        assert_eq!(
+            clip_utf16("abc", 63),
+            "abc".encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(clip_utf16("abcdef", 3).len(), 3);
+        // U+1F3AE is a surrogate pair: cutting between its halves drops the half.
+        let cut = clip_utf16("ab\u{1F3AE}", 3);
+        assert_eq!(cut, "ab".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(clip_utf16("ab\u{1F3AE}", 4).len(), 4);
+        assert!(clip_utf16("", 5).is_empty());
     }
 
     #[test]

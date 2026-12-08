@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use respawn_core::audio::AudioBackend;
+use respawn_core::gacha::GachaGame;
 use respawn_core::gamemode::SystemBackend;
 use respawn_core::model::Launch;
 use respawn_core::platform::{Platform, PlatformError};
@@ -122,6 +123,10 @@ impl Platform for WinPlatform {
 
     fn system(&self) -> Box<dyn SystemBackend> {
         Box::new(crate::system::WinSystem::new())
+    }
+
+    fn gacha_install_hints(&self, game: &'static GachaGame) -> Vec<PathBuf> {
+        locate::gacha_install_hints(game)
     }
 
     fn data_dir(&self) -> PathBuf {

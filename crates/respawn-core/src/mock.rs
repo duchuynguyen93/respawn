@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::audio::{
     AudioAction, AudioBackend, AudioDevice, AudioError, AudioSession, AudioState, Flow,
 };
+use crate::gacha::{Archive, GachaGame, GachaHttp, HttpResponse};
 use crate::gamemode::{MockSystem, SystemBackend};
 use crate::model::{Cover, Game, GameId, Launch, Source};
 use crate::platform::{Platform, PlatformError};
@@ -211,6 +212,15 @@ impl AudioBackend for MockAudio {
     }
 }
 
+/// The mock platform never reaches the network.
+struct NoNet;
+
+impl GachaHttp for NoNet {
+    fn get(&self, _url: &str) -> Result<HttpResponse, String> {
+        Err("mock platform: no network".into())
+    }
+}
+
 struct MockProc {
     info: ProcInfo,
     until: Instant,
@@ -224,6 +234,9 @@ pub struct MockPlatform {
     lifetime: Duration,
     data_dir: PathBuf,
     next_pid: AtomicU32,
+    gacha_seed: bool,
+    gacha_hints: Vec<(String, PathBuf)>,
+    gacha_http: Arc<dyn GachaHttp>,
 }
 
 impl Default for MockPlatform {
@@ -250,7 +263,28 @@ impl MockPlatform {
             lifetime: DEFAULT_PROCESS_LIFETIME,
             data_dir,
             next_pid: AtomicU32::new(9000),
+            gacha_seed: true,
+            gacha_hints: Vec::new(),
+            gacha_http: Arc::new(NoNet),
         }
+    }
+
+    /// Do not store the fake Gacha history (it is on by default so the UI has data).
+    pub fn without_gacha_seed(mut self) -> Self {
+        self.gacha_seed = false;
+        self
+    }
+
+    /// Report `dir` as a place where Gacha folder detection may find game `key`.
+    pub fn with_gacha_install(mut self, key: &str, dir: impl Into<PathBuf>) -> Self {
+        self.gacha_hints.push((key.to_string(), dir.into()));
+        self
+    }
+
+    /// Answer history API requests with `http` instead of failing (tests).
+    pub fn with_gacha_http(mut self, http: Arc<dyn GachaHttp>) -> Self {
+        self.gacha_http = http;
+        self
     }
 
     pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -394,6 +428,26 @@ impl Platform for MockPlatform {
 
     fn system(&self) -> Box<dyn SystemBackend> {
         Box::new(self.system.clone())
+    }
+
+    fn gacha_install_hints(&self, game: &'static GachaGame) -> Vec<PathBuf> {
+        self.gacha_hints
+            .iter()
+            .filter(|(k, _)| k == game.key)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    fn gacha_http(&self) -> Arc<dyn GachaHttp> {
+        self.gacha_http.clone()
+    }
+
+    fn gacha_mock_archives(&self) -> Vec<Archive> {
+        if self.gacha_seed {
+            crate::gacha::mock::mock_archives()
+        } else {
+            Vec::new()
+        }
     }
 
     fn data_dir(&self) -> PathBuf {

@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod covers;
+pub mod gacha;
 pub mod gamemode;
 pub mod library;
 pub mod mock;

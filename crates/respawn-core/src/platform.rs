@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use thiserror::Error;
 
 use crate::audio::AudioBackend;
+use crate::gacha::{Archive, GachaGame, GachaHttp, UreqHttp};
 use crate::gamemode::{NullSystem, SystemBackend};
 use crate::model::Launch;
 use crate::scan::ScanOutcome;
@@ -29,6 +31,21 @@ pub trait Platform: Send + Sync {
     /// thread. Platforms without support keep the default, which does nothing.
     fn system(&self) -> Box<dyn SystemBackend> {
         Box::new(NullSystem)
+    }
+    /// Folders that may hold the game of `game` (registry keys, HoYoPlay config), for
+    /// Gacha folder detection. They need not hold the game: the core checks. Platforms that
+    /// know nothing keep the empty default.
+    fn gacha_install_hints(&self, game: &'static GachaGame) -> Vec<PathBuf> {
+        let _ = game;
+        Vec::new()
+    }
+    /// The client for the wish history API.
+    fn gacha_http(&self) -> Arc<dyn GachaHttp> {
+        Arc::new(UreqHttp::new())
+    }
+    /// Fake history to store on first start, for platforms that have no game (mock only).
+    fn gacha_mock_archives(&self) -> Vec<Archive> {
+        Vec::new()
     }
     fn data_dir(&self) -> PathBuf;
     /// Local time zone offset east of UTC, used to cut play-time days.
