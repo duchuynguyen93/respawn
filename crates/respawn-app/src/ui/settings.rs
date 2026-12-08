@@ -214,6 +214,7 @@ impl RespawnApp {
                 ),
             ));
 
+        let saves = self.saves_settings(cx);
         div()
             .id("settings-page")
             .size_full()
@@ -242,6 +243,7 @@ impl RespawnApp {
                             .child(overline(&self.tr("settings.tracking")))
                             .child(tracking),
                     )
+                    .child(saves)
                     .child(
                         div()
                             .flex()

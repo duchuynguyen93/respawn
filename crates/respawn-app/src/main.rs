@@ -10,6 +10,7 @@ mod gacha;
 mod hoyolab;
 mod i18n;
 mod logging;
+mod saves;
 mod theme;
 mod ui;
 

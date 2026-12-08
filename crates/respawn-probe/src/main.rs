@@ -905,7 +905,12 @@ fn saves_test(
             let _ = std::fs::create_dir_all(&dir);
             let dest = dir.join("manifest.yaml");
             let started = Instant::now();
-            match UreqManifestHttp::new().download(MANIFEST_URL, None, &dest) {
+            match UreqManifestHttp::new().download(
+                MANIFEST_URL,
+                None,
+                &dest,
+                &std::sync::atomic::AtomicBool::new(false),
+            ) {
                 Ok(_) => r.line(format!(
                     "downloaded {} in {:.1} s",
                     display(&dest),

@@ -837,6 +837,7 @@ impl RespawnApp {
             .child(self.day_chart(id))
             .child(self.profile_chooser(id, cx))
             .child(self.game_mode_chooser(id, cx))
+            .child(self.saves_section(id, cx))
             .child(div().flex().flex_row().gap(px(8.)).child(fav).child(hide))
             .child(self.rename_section())
             .when(game.source == Source::Manual, |d| d.child(remove));

@@ -12,6 +12,7 @@ use gpui_kit::*;
 use respawn_core::gacha::{GachaEvent, GachaStore, uigf};
 use respawn_core::gamemode::norm_exe;
 use respawn_core::hoyolab::{self, GameConfig, HoyolabEvent, NoticeKind, Secret};
+use respawn_core::saves::{BackupOutcome, SavesConfig, SavesErrorKind, SavesEvent};
 use respawn_core::{
     AppVolume, AudioProfile, AudioState, Filter, Flow, Game, GameId, GameModeConfig,
     GameModeOverride, HdrChoice, Library, Platform, PlayStats, ScanOutcome, Service,
@@ -26,6 +27,7 @@ use crate::covers::{self, CoverCache, Lookup};
 use crate::gacha::GachaState;
 use crate::hoyolab::{HoyoState, HoyoTab, duration_text};
 use crate::i18n::{Lang, t, tf};
+use crate::saves::{OpenFiles, SavesState, format_bytes};
 
 /// How often the UI drains the service channel and refreshes the playing clock.
 const PUMP: Duration = Duration::from_millis(100);
@@ -318,6 +320,7 @@ pub struct RespawnApp {
     pub gacha: GachaState,
     pub gacha_store: GachaStore,
     pub hoyo: HoyoState,
+    pub saves: SavesState,
     /// Whole seconds of the last clock redraw, so the banner repaints once per second.
     last_clock_sec: u64,
     pub grid_scroll: UniformListScrollHandle,
@@ -419,6 +422,7 @@ impl RespawnApp {
             gacha: GachaState::new(),
             gacha_store: GachaStore::new(store_dir.as_path()),
             hoyo: HoyoState::new(),
+            saves: SavesState::default(),
             last_clock_sec: 0,
             grid_scroll: UniformListScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
@@ -838,7 +842,7 @@ impl RespawnApp {
             ServiceEvent::System(state) => self.sys = state,
             ServiceEvent::Gacha(e) => self.handle_gacha(e),
             ServiceEvent::Hoyolab(e) => self.handle_hoyolab(e),
-            ServiceEvent::Saves(_) => {}
+            ServiceEvent::Saves(e) => self.handle_saves(e),
             ServiceEvent::Warning(w) => {
                 self.warnings.push(w);
                 let extra = self.warnings.len().saturating_sub(WARNINGS_KEPT);
@@ -953,6 +957,10 @@ impl RespawnApp {
         self.selected = id;
         self.detail_profile_open = false;
         self.confirm_remove = false;
+        self.saves.open_files = None;
+        self.saves.confirm_restore = None;
+        self.saves.failed_restore = None;
+        self.saves_refresh_selected();
         cx.notify();
     }
 
@@ -1182,6 +1190,260 @@ impl RespawnApp {
                 }
             }
         }
+    }
+
+    // ---- saves ---------------------------------------------------------------------------
+
+    /// Asks for the save locations and backups of the open game (nothing while the feature is off).
+    pub fn saves_refresh_selected(&self) {
+        if let Some(id) = self.selected.clone().filter(|_| self.saves.enabled()) {
+            self.service.send(ServiceCommand::SavesRefresh(id));
+        }
+    }
+
+    fn handle_saves(&mut self, ev: SavesEvent) {
+        self.saves.apply(&ev);
+        let game_name = |this: &Self, id: &GameId| {
+            this.library.get(id).map_or_else(
+                || id.as_str().to_string(),
+                |g| this.library.display_title(g).to_string(),
+            )
+        };
+        // Toasts need a window; with the app in the tray the backups just happen.
+        let visible = self.window.is_some();
+        match ev {
+            SavesEvent::Status(s) => {
+                if s.config.enabled {
+                    self.saves_refresh_selected();
+                }
+            }
+            SavesEvent::BackupDone {
+                game,
+                outcome,
+                auto,
+            } if visible => {
+                let name = game_name(self, &game);
+                let text = match (&outcome, auto) {
+                    (BackupOutcome::Created(b), false) => self.trf(
+                        "saves.toast.created",
+                        &[
+                            ("n", &b.files.to_string()),
+                            ("size", &format_bytes(b.bytes)),
+                        ],
+                    ),
+                    (BackupOutcome::Created(_), true) => {
+                        self.trf("saves.toast.created_auto", &[("game", &name)])
+                    }
+                    // Nothing new is not worth a toast the user did not ask for.
+                    (_, true) if !matches!(outcome, BackupOutcome::TooLarge) => return,
+                    (BackupOutcome::Unchanged, _) => self.tr("saves.toast.unchanged"),
+                    (BackupOutcome::NothingToBackUp, _) => self.tr("saves.toast.nothing"),
+                    (BackupOutcome::TooLarge, _) => self.tr("saves.toast.too_large"),
+                };
+                self.toast = Some((text, Instant::now()));
+            }
+            SavesEvent::RestoreDone { report, .. } if visible => {
+                let n = report.restored.len().to_string();
+                let text = if report.failed.is_empty() {
+                    self.trf("saves.toast.restored", &[("n", &n)])
+                } else {
+                    let m = report.failed.len().to_string();
+                    self.trf("saves.toast.restored_failed", &[("n", &n), ("m", &m)])
+                };
+                self.toast = Some((text, Instant::now()));
+            }
+            SavesEvent::Error { kind, message, .. } if visible => {
+                let key = match kind {
+                    SavesErrorKind::Disabled => "saves.err.disabled",
+                    SavesErrorKind::UnknownGame => "saves.err.unknown",
+                    SavesErrorKind::GameRunning => "saves.err.running",
+                    SavesErrorKind::Manifest => "saves.err.manifest",
+                    SavesErrorKind::Unsafe => "saves.err.unsafe",
+                    SavesErrorKind::TooLarge => "saves.err.too_large",
+                    SavesErrorKind::Io => "saves.err.io",
+                };
+                log::warn!("saves: {message}");
+                self.toast = Some((self.trf(key, &[("msg", &message)]), Instant::now()));
+            }
+            _ => {}
+        }
+    }
+
+    /// Changes the config the service holds; the view shows the new value at once.
+    pub fn saves_edit(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut SavesConfig)) {
+        let mut config = self
+            .saves
+            .status
+            .as_ref()
+            .map(|s| s.config.clone())
+            .unwrap_or_default();
+        edit(&mut config);
+        if let Some(s) = self.saves.status.as_mut() {
+            s.config = config.clone();
+        }
+        self.service.send(ServiceCommand::SavesSetConfig(config));
+        cx.notify();
+    }
+
+    pub fn saves_set_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.saves_edit(cx, |c| c.enabled = on);
+        if on {
+            self.saves_refresh_selected();
+        }
+    }
+
+    pub fn saves_set_game_enabled(&mut self, id: &GameId, on: bool, cx: &mut Context<Self>) {
+        let key = id.as_str().to_string();
+        self.saves_edit(cx, move |c| {
+            if on {
+                c.disabled.remove(&key);
+            } else {
+                c.disabled.insert(key);
+            }
+        });
+    }
+
+    pub fn saves_set_keep(&mut self, keep: u32, cx: &mut Context<Self>) {
+        self.saves_edit(cx, |c| c.keep = keep.clamp(1, 100));
+    }
+
+    pub fn saves_update_manifest(&mut self, cx: &mut Context<Self>) {
+        self.service.send(ServiceCommand::SavesUpdateManifest);
+        cx.notify();
+    }
+
+    pub fn saves_backup_now(&mut self, id: &GameId, cx: &mut Context<Self>) {
+        if self.saves.busy.insert(id.clone()) {
+            self.service
+                .send(ServiceCommand::SavesBackupNow(id.clone()));
+        }
+        cx.notify();
+    }
+
+    /// Opens the folder the saves live in (the first one the manifest paths matched).
+    pub fn saves_open_folder(&mut self, id: &GameId, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .saves
+            .locations
+            .get(id)
+            .and_then(|l| l.folders.first().cloned())
+        else {
+            return;
+        };
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().map(PathBuf::from).unwrap_or(path)
+        };
+        cx.open_with_system(&dir);
+    }
+
+    /// Opens or closes the list of files inside a backup.
+    pub fn saves_toggle_files(&mut self, id: &GameId, backup: PathBuf, cx: &mut Context<Self>) {
+        if self
+            .saves
+            .open_files
+            .as_ref()
+            .is_some_and(|o| o.backup == backup)
+        {
+            self.saves.open_files = None;
+        } else {
+            self.saves.open_files = Some(OpenFiles {
+                backup: backup.clone(),
+                files: None,
+            });
+            self.service.send(ServiceCommand::SavesInspect {
+                game: id.clone(),
+                backup,
+            });
+        }
+        cx.notify();
+    }
+
+    /// First click arms the restore, the second one (on the same backup) sends it.
+    pub fn saves_arm_restore(&mut self, backup: PathBuf, cx: &mut Context<Self>) {
+        self.saves.confirm_restore = Some(backup);
+        cx.notify();
+    }
+
+    pub fn saves_restore(&mut self, id: &GameId, backup: PathBuf, cx: &mut Context<Self>) {
+        self.saves.confirm_restore = None;
+        self.saves.failed_restore = None;
+        if self.saves.busy.insert(id.clone()) {
+            self.service.send(ServiceCommand::SavesRestore {
+                game: id.clone(),
+                backup,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Asks for a folder with saves the manifest does not know.
+    pub fn saves_pick_extra(&mut self, id: &GameId, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.tr("saves.pick_prompt").into()),
+        });
+        let id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if let Some(dir) = paths.into_iter().next() {
+                let _ = this.update(cx, |s, cx| {
+                    let key = id.as_str().to_string();
+                    s.saves_edit(cx, |c| {
+                        let list = c.extra_paths.entry(key).or_default();
+                        if !list.contains(&dir) {
+                            list.push(dir);
+                        }
+                    });
+                    s.saves_refresh_selected();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn saves_remove_extra(
+        &mut self,
+        id: &GameId,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let key = id.as_str().to_string();
+        self.saves_edit(cx, |c| {
+            if let Some(list) = c.extra_paths.get_mut(&key) {
+                list.retain(|p| p != path);
+            }
+        });
+        self.saves_refresh_selected();
+    }
+
+    /// Asks for the folder backups go to; `None` goes back to the default.
+    pub fn saves_set_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.saves_edit(cx, |c| c.backup_root = root);
+        self.saves_refresh_selected();
+    }
+
+    pub fn saves_pick_root(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.tr("saves.root_prompt").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if let Some(dir) = paths.into_iter().next() {
+                let _ = this.update(cx, |s, cx| s.saves_set_root(Some(dir), cx));
+            }
+        })
+        .detach();
     }
 
     // ---- hoyolab -------------------------------------------------------------------------
@@ -1938,7 +2200,8 @@ impl RespawnApp {
     /// `RESPAWN_DEMO="page:audio,edit:0"`. Steps: `page:audio|gamemode|settings|library`, `try:1|0`,
     /// `gm:enable|hdr|power|close|throttle|pickpower|pickclose`, `detailgm`, `select:N` and
     /// `launch:N` (N indexes the visible grid), `lang:vi`, `edit:N` (profile N), `fav:N`,
-    /// `page:hoyo`, `hoyotab:notes|gacha`, `hoyosignedout`.
+    /// `page:hoyo`, `hoyotab:notes|gacha`, `hoyosignedout`, `saves:on|off`, `selectid:<game id>`,
+    /// `savesbackup`, `savesfiles[:N]`, `savesrestore[:N]` (Nth backup of the open game).
     fn run_demo_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(script) = std::env::var("RESPAWN_DEMO")
             .ok()
@@ -2067,6 +2330,32 @@ impl RespawnApp {
                                 _ => None,
                             };
                             this.set_editor_pick(pick, cx);
+                        }
+                        "saves" => {
+                            // saves:on|off — the feature, with the default backup folder.
+                            this.saves_set_enabled(arg != "off", cx);
+                        }
+                        "selectid" => {
+                            this.open_game(GameId(arg.to_string()), cx);
+                        }
+                        "savesbackup" => {
+                            if let Some(id) = this.selected.clone() {
+                                this.saves_backup_now(&id, cx);
+                            }
+                        }
+                        "savesfiles" | "savesrestore" => {
+                            // The nth backup of the open game (0 = newest).
+                            let backup = this.selected.clone().and_then(|id| {
+                                let b = this.saves.backups.get(&id)?.get(nth.unwrap_or(0))?;
+                                Some((id, b.path.clone()))
+                            });
+                            if let Some((id, path)) = backup {
+                                if name == "savesfiles" {
+                                    this.saves_toggle_files(&id, path, cx);
+                                } else {
+                                    this.saves_arm_restore(path, cx);
+                                }
+                            }
                         }
                         "detailpick" => {
                             this.detail_profile_open = true;

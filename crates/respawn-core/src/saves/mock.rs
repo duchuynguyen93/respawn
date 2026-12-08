@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 use super::hub::{Download, ManifestHttp};
 use super::resolve::SaveEnv;
@@ -155,7 +156,13 @@ impl Default for MockManifestHttp {
 }
 
 impl ManifestHttp for MockManifestHttp {
-    fn download(&self, _url: &str, etag: Option<&str>, dest: &Path) -> Result<Download, String> {
+    fn download(
+        &self,
+        _url: &str,
+        etag: Option<&str>,
+        dest: &Path,
+        _cancel: &AtomicBool,
+    ) -> Result<Download, String> {
         self.calls.lock().unwrap().push(etag.map(str::to_string));
         if etag == Some(self.etag.as_str()) {
             return Ok(Download::NotModified);
@@ -171,7 +178,13 @@ impl ManifestHttp for MockManifestHttp {
 pub struct OfflineManifestHttp;
 
 impl ManifestHttp for OfflineManifestHttp {
-    fn download(&self, _: &str, _: Option<&str>, _: &Path) -> Result<Download, String> {
+    fn download(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &Path,
+        _: &AtomicBool,
+    ) -> Result<Download, String> {
         Err("no network".into())
     }
 }

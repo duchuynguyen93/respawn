@@ -5,6 +5,7 @@ mod gacha;
 mod gamemode;
 mod hoyolab;
 mod library;
+mod saves;
 mod settings;
 pub mod widgets;
 

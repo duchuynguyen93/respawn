@@ -10,12 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -45,10 +46,21 @@ pub enum Download {
     Fetched { etag: Option<String> },
 }
 
+/// How long [`SavesHub::shutdown`] waits for the job that is running.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 /// Fetches the manifest. `etag` is the one of the copy the caller already has.
 pub trait ManifestHttp: Send + Sync {
     /// Writes the body to `dest` (the caller renames it). Errors are text for the user.
-    fn download(&self, url: &str, etag: Option<&str>, dest: &Path) -> Result<Download, String>;
+    /// `cancel` is set when Respawn quits: stop between two chunks, remove `dest` and return an
+    /// error.
+    fn download(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        dest: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Download, String>;
 }
 
 pub struct UreqManifestHttp {
@@ -82,7 +94,13 @@ impl Default for UreqManifestHttp {
 }
 
 impl ManifestHttp for UreqManifestHttp {
-    fn download(&self, url: &str, etag: Option<&str>, dest: &Path) -> Result<Download, String> {
+    fn download(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        dest: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Download, String> {
         let mut req = self.agent.get(url);
         if let Some(e) = etag {
             req = req.header("If-None-Match", e);
@@ -102,8 +120,20 @@ impl ManifestHttp for UreqManifestHttp {
                     .limit(MAX_DOWNLOAD_BYTES)
                     .reader();
                 let mut out = BufWriter::new(File::create(dest).map_err(|e| e.to_string())?);
-                io::copy(&mut body, &mut out).map_err(|e| e.to_string())?;
-                io::Write::flush(&mut out).map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        drop(out);
+                        let _ = fs::remove_file(dest);
+                        return Err("cancelled".into());
+                    }
+                    let n = body.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                }
+                out.flush().map_err(|e| e.to_string())?;
                 Ok(Download::Fetched { etag })
             }
             s => Err(format!("HTTP {s}")),
@@ -210,6 +240,10 @@ pub struct SavesHub {
     /// work still sees a game that started in the meantime.
     running: Arc<Mutex<BTreeSet<GameId>>>,
     steam_root: Option<PathBuf>,
+    /// Set by `shutdown`: queued jobs are skipped and a manifest download stops.
+    cancel: Arc<AtomicBool>,
+    /// A restore is writing files; `shutdown` waits for it however long it takes.
+    restoring: Arc<AtomicBool>,
     /// Games waiting for their backup: `(game, unix time it is due)`.
     pending: BTreeMap<GameId, u64>,
     retry_at: u64,
@@ -239,7 +273,11 @@ impl SavesHub {
         let sink: Sink = Arc::new(sink);
         let (tx, rx) = mpsc::channel();
         let running = Arc::new(Mutex::new(BTreeSet::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let restoring = Arc::new(AtomicBool::new(false));
         let worker = Worker {
+            cancel: cancel.clone(),
+            restoring: restoring.clone(),
             running: running.clone(),
             http: platform.saves_http(),
             dir: dir.clone(),
@@ -261,6 +299,8 @@ impl SavesHub {
             join,
             running,
             steam_root: None,
+            cancel,
+            restoring,
             pending: BTreeMap::new(),
             retry_at: 0,
         };
@@ -490,10 +530,26 @@ impl SavesHub {
         }
     }
 
+    /// Drops the queued jobs, stops a manifest download and waits up to [`SHUTDOWN_WAIT`] for the
+    /// job that runs; after that the worker thread is left behind (the process is ending). A
+    /// restore in progress is always waited for: it must not stop half way.
     pub fn shutdown(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Job::Shutdown);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        let Some(j) = self.join.take() else {
+            return;
+        };
+        let started = Instant::now();
+        loop {
+            if j.is_finished() {
+                let _ = j.join();
+                return;
+            }
+            if started.elapsed() >= SHUTDOWN_WAIT && !self.restoring.load(Ordering::SeqCst) {
+                log::warn!("saves: the worker is still busy; left running");
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -505,6 +561,8 @@ impl Drop for SavesHub {
 }
 
 struct Worker {
+    cancel: Arc<AtomicBool>,
+    restoring: Arc<AtomicBool>,
     running: Arc<Mutex<BTreeSet<GameId>>>,
     http: Arc<dyn ManifestHttp>,
     dir: PathBuf,
@@ -516,6 +574,9 @@ struct Worker {
 impl Worker {
     fn run(mut self, rx: Receiver<Job>) {
         while let Ok(job) = rx.recv() {
+            if self.cancel.load(Ordering::SeqCst) {
+                break;
+            }
             match job {
                 Job::Shutdown => break,
                 Job::Load(games) => self.load(&games),
@@ -616,7 +677,9 @@ impl Worker {
             .as_ref()
             .and_then(|s| s.etag.clone())
             .filter(|_| raw.is_file());
-        let got = self.http.download(MANIFEST_URL, etag.as_deref(), &part);
+        let got = self
+            .http
+            .download(MANIFEST_URL, etag.as_deref(), &part, &self.cancel);
         match got {
             Err(e) => {
                 let _ = fs::remove_file(&part);
@@ -741,6 +804,12 @@ impl Worker {
     }
 
     fn restore_game(&mut self, game: &Game, zip: &Path, ctx: &Ctx) {
+        self.restoring.store(true, Ordering::SeqCst);
+        self.restore_inner(game, zip, ctx);
+        self.restoring.store(false, Ordering::SeqCst);
+    }
+
+    fn restore_inner(&mut self, game: &Game, zip: &Path, ctx: &Ctx) {
         // `include_config` is forced on: a backup made while it was on must stay restorable
         // after the user turns it off (the paths are checked against the game's save paths).
         let (_, patterns, _) = self.resolve_with(game, ctx, true);

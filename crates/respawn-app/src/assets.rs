@@ -26,6 +26,7 @@ icons!(
     "eye",
     "play",
     "plus",
+    "minus",
     "mic",
     "headphones",
     "folder-open",

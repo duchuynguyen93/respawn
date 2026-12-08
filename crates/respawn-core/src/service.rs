@@ -1429,7 +1429,7 @@ mod tests {
         const STARDEW: &str = "steam:413150";
         const HADES: &str = "steam:1145350";
 
-        fn saves_rig(http: Arc<MockManifestHttp>) -> Rig {
+        fn saves_rig<H: crate::saves::ManifestHttp + 'static>(http: Arc<H>) -> Rig {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::new(dir.path());
             let platform = Arc::new(
@@ -1504,6 +1504,58 @@ mod tests {
             assert!(http.requests().is_empty(), "no download while off");
             assert!(!rig._dir.path().join("saves/manifest.yaml").exists());
             assert!(!rig._dir.path().join("backups").exists());
+        }
+
+        /// A download that takes 30 s. A polite one looks at `cancel`; the other one does not.
+        struct SlowHttp {
+            polite: bool,
+        }
+
+        impl crate::saves::ManifestHttp for SlowHttp {
+            fn download(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                dest: &std::path::Path,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<crate::saves::Download, String> {
+                std::fs::write(dest, b"partial").unwrap();
+                for _ in 0..600 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if self.polite && cancel.load(Ordering::SeqCst) {
+                        let _ = std::fs::remove_file(dest);
+                        return Err("cancelled".into());
+                    }
+                }
+                Err("too slow".into())
+            }
+        }
+
+        fn shutdown_while_downloading(polite: bool) -> (Duration, PathBuf) {
+            let rig = saves_rig(Arc::new(SlowHttp { polite }));
+            rig.handle.send(ServiceCommand::SavesSetConfig(SavesConfig {
+                enabled: true,
+                ..SavesConfig::default()
+            }));
+            rig.saves_status(|s| s.manifest.state == ManifestState::Updating);
+            // Let the worker get into the download.
+            std::thread::sleep(Duration::from_millis(300));
+            let started = Instant::now();
+            rig.handle.shutdown();
+            (started.elapsed(), rig.store.dir().join("saves"))
+        }
+
+        #[test]
+        fn shutdown_stops_a_manifest_download_and_removes_the_part_file() {
+            let (took, dir) = shutdown_while_downloading(true);
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            assert!(!dir.join("manifest.yaml.part").exists());
+        }
+
+        #[test]
+        fn shutdown_does_not_wait_longer_than_six_seconds_for_a_stuck_download() {
+            let (took, _) = shutdown_while_downloading(false);
+            assert!(took < Duration::from_secs(6), "{took:?}");
         }
 
         #[test]
