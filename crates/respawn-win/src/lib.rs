@@ -21,6 +21,8 @@ mod policy_config;
 #[cfg(windows)]
 mod proc;
 #[cfg(windows)]
+mod secret;
+#[cfg(windows)]
 mod shell;
 #[cfg(windows)]
 mod version;

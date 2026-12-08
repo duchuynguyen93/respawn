@@ -2,6 +2,8 @@
 //! which keeps the workspace building and testable on a Mac.
 
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::Arc;
 
 use respawn_core::audio::AudioBackend;
 use respawn_core::gacha::GachaGame;
@@ -127,6 +129,15 @@ impl Platform for WinPlatform {
 
     fn gacha_install_hints(&self, game: &'static GachaGame) -> Vec<PathBuf> {
         locate::gacha_install_hints(game)
+    }
+
+    /// The HoYoLAB cookie, encrypted with DPAPI for the current Windows user, in
+    /// `<data>/hoyolab.bin`. Off Windows the trait default keeps it in memory.
+    #[cfg(windows)]
+    fn hoyolab_secrets(&self) -> Arc<dyn respawn_core::hoyolab::SecretStore> {
+        Arc::new(crate::secret::DpapiStore::new(
+            self.data_dir().join("hoyolab.bin"),
+        ))
     }
 
     fn data_dir(&self) -> PathBuf {

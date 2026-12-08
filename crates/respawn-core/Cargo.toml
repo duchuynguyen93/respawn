@@ -11,6 +11,8 @@ serde_json = "1.0.154"
 thiserror = "2.0.21"
 dirs = "6"
 log = "0.4.35"
+# MD5 for the HoYoLAB request signature (RustCrypto, MIT OR Apache-2.0, already in the lock file).
+md-5 = "0.10.6"
 
 # Covers are fetched over HTTPS. Off Windows ureq keeps its default (rustls); on Windows it uses
 # Schannel through native-tls: no C crypto library to build, OS trust store, and the crate still

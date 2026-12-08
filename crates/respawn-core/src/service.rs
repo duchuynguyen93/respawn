@@ -23,7 +23,8 @@ use crate::gamemode::{
     GameModeConfig, GameModeEngine, GameModeRestore, Protect, SysAction, SysState, SystemBackend,
     game_mode_wanted,
 };
-use crate::model::{Game, GameId, GameMeta, Source};
+use crate::hoyolab::{GameConfig, HoyolabEvent, HoyolabHub, Secret};
+use crate::model::{Game, GameId, GameMeta, Launch, Source};
 use crate::platform::Platform;
 use crate::playtime::Session;
 use crate::scan::ScanOutcome;
@@ -102,6 +103,26 @@ pub enum ServiceCommand {
     /// Gacha: find every game again (when the page opens); syncs games with a new key and sends
     /// a `GachaEvent::Status` for each game.
     GachaRefresh,
+    /// HoYoLAB: the user pasted a cookie (header string, one pair per line or table rows).
+    /// Answered by `ServiceEvent::Hoyolab`: `Error` when it is not a usable cookie, otherwise
+    /// `Status`, then `Account` per game and `Note`s.
+    HoyolabSetCookie(Secret),
+    /// HoYoLAB: forget the cookie, the accounts and the notes.
+    HoyolabSignOut,
+    /// HoYoLAB: ask for the notes now (the page opened, `force` false: a rate-limit pause holds)
+    /// or because the user pressed refresh (`force` true).
+    HoyolabRefresh {
+        force: bool,
+    },
+    /// HoYoLAB: check in now for one game (`HoyolabGame::key`), whatever the automatic setting.
+    HoyolabCheckIn(&'static str),
+    /// HoYoLAB: new switches for one game (stamina threshold, notices, automatic check-in).
+    HoyolabSetConfig {
+        game: &'static str,
+        config: GameConfig,
+    },
+    /// HoYoLAB: open the check-in page of a game in the browser (for a captcha).
+    HoyolabOpenCheckIn(&'static str),
     /// Ends running sessions, undoes active profiles, stops the thread.
     Shutdown,
 }
@@ -124,6 +145,8 @@ pub enum ServiceEvent {
     System(SysState),
     /// Wish history: status of a game, new pulls stored, tray reminder.
     Gacha(GachaEvent),
+    /// HoYoLAB notes, check-in and tray notices.
+    Hoyolab(HoyolabEvent),
     Warning(String),
 }
 
@@ -210,6 +233,7 @@ struct Worker {
     last_restore: Option<RestorePoint>,
     poll_now: bool,
     gacha: GachaHub,
+    hoyolab: HoyolabHub,
 }
 
 fn flatten(scans: &[ScanOutcome]) -> Vec<Game> {
@@ -241,6 +265,15 @@ impl Worker {
                 let _ = gacha_events.send(ServiceEvent::Gacha(e));
             },
         );
+        let hoyolab_events = events.clone();
+        let hoyolab = HoyolabHub::new(
+            platform.clone(),
+            store.dir(),
+            config.clock.clone(),
+            move |e| {
+                let _ = hoyolab_events.send(ServiceEvent::Hoyolab(e));
+            },
+        );
         Worker {
             platform,
             store,
@@ -268,6 +301,7 @@ impl Worker {
             last_restore: None,
             poll_now: false,
             gacha,
+            hoyolab,
         }
     }
 
@@ -456,6 +490,21 @@ impl Worker {
                 self.gacha.set_install_dir(game, dir, &self.games);
             }
             ServiceCommand::GachaRefresh => self.gacha.refresh_all(&self.games),
+            ServiceCommand::HoyolabSetCookie(secret) => self.hoyolab.set_cookie(&secret),
+            ServiceCommand::HoyolabSignOut => self.hoyolab.sign_out(),
+            ServiceCommand::HoyolabRefresh { force } => self.hoyolab.refresh(force),
+            ServiceCommand::HoyolabCheckIn(game) => self.hoyolab.check_in(game),
+            ServiceCommand::HoyolabSetConfig { game, config } => {
+                self.hoyolab.set_config(game, config);
+            }
+            ServiceCommand::HoyolabOpenCheckIn(game) => match self.hoyolab.checkin_page(game) {
+                Some(url) => {
+                    if let Err(e) = self.platform.launch(&Launch::Uri(url.to_string())) {
+                        self.warn(format!("cannot open the check-in page: {e}"));
+                    }
+                }
+                None => log::warn!("hoyolab: unknown game {game}"),
+            },
             ServiceCommand::Shutdown => {}
         }
     }
@@ -474,6 +523,7 @@ impl Worker {
         let now = (self.config.clock)();
         let procs = self.platform.processes();
         self.gacha.poll(now, &procs, &self.games);
+        self.hoyolab.poll(now, &procs);
         for ev in self.tracker.feed(now, &procs, &self.games) {
             match ev {
                 WatchEvent::Started { .. } => {}
@@ -728,6 +778,7 @@ impl Worker {
         }
         self.store.clear_restore_point();
         self.gacha.shutdown();
+        self.hoyolab.shutdown();
     }
 }
 
@@ -1220,6 +1271,38 @@ mod tests {
             let uid = store.uids(g.key).remove(0);
             assert!(store.load(g.key, &uid).unwrap().items.len() >= 300);
         }
+    }
+
+    #[test]
+    fn mock_platform_is_signed_in_to_hoyolab_and_commands_reach_the_hub() {
+        use crate::hoyolab::{CheckInResult, HoyolabEvent, Secret};
+        let rig = rig_with(|_, _| {});
+        let mut notes = std::collections::HashSet::new();
+        rig.wait(|e| {
+            if let ServiceEvent::Hoyolab(HoyolabEvent::Note(n)) = e {
+                notes.insert(n.game);
+            }
+            (notes.len() == 3).then_some(())
+        });
+        rig.handle.send(ServiceCommand::HoyolabCheckIn("hk4e"));
+        rig.wait(|e| match e {
+            ServiceEvent::Hoyolab(HoyolabEvent::CheckIn {
+                game: "hk4e",
+                result,
+            }) => {
+                assert!(matches!(result, CheckInResult::Done { .. }));
+                Some(())
+            }
+            _ => None,
+        });
+        // A cookie in a command or event never shows in `{:?}`.
+        let cmd = ServiceCommand::HoyolabSetCookie(Secret::new("ltoken_v2=TOPSECRET; ltuid_v2=1"));
+        assert!(!format!("{cmd:?}").contains("TOPSECRET"));
+        rig.handle.send(ServiceCommand::HoyolabSignOut);
+        rig.wait(|e| match e {
+            ServiceEvent::Hoyolab(HoyolabEvent::Status(s)) if !s.signed_in => Some(()),
+            _ => None,
+        });
     }
 
     #[test]

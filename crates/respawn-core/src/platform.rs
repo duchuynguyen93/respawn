@@ -6,6 +6,7 @@ use thiserror::Error;
 use crate::audio::AudioBackend;
 use crate::gacha::{Archive, GachaGame, GachaHttp, UreqHttp};
 use crate::gamemode::{NullSystem, SystemBackend};
+use crate::hoyolab::{HoyoHttp, MemorySecretStore, SecretStore, UreqHoyo};
 use crate::model::Launch;
 use crate::scan::ScanOutcome;
 use crate::store::Settings;
@@ -46,6 +47,15 @@ pub trait Platform: Send + Sync {
     /// Fake history to store on first start, for platforms that have no game (mock only).
     fn gacha_mock_archives(&self) -> Vec<Archive> {
         Vec::new()
+    }
+    /// The client for the HoYoLAB API.
+    fn hoyolab_http(&self) -> Arc<dyn HoyoHttp> {
+        Arc::new(UreqHoyo::new())
+    }
+    /// Where the HoYoLAB cookie is kept between runs. Called once. The default keeps it in
+    /// memory only; Windows encrypts it with DPAPI.
+    fn hoyolab_secrets(&self) -> Arc<dyn SecretStore> {
+        MemorySecretStore::shared()
     }
     fn data_dir(&self) -> PathBuf;
     /// Local time zone offset east of UTC, used to cut play-time days.

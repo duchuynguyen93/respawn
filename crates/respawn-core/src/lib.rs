@@ -6,6 +6,7 @@ pub mod audio;
 pub mod covers;
 pub mod gacha;
 pub mod gamemode;
+pub mod hoyolab;
 pub mod library;
 pub mod mock;
 pub mod model;

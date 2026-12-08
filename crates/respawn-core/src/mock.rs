@@ -10,6 +10,7 @@ use crate::audio::{
 };
 use crate::gacha::{Archive, GachaGame, GachaHttp, HttpResponse};
 use crate::gamemode::{MockSystem, SystemBackend};
+use crate::hoyolab::{HoyoHttp, MemorySecretStore, MockHoyoHttp, SecretStore, mock_cookie};
 use crate::model::{Cover, Game, GameId, Launch, Source};
 use crate::platform::{Platform, PlatformError};
 use crate::playtime::Session;
@@ -237,6 +238,8 @@ pub struct MockPlatform {
     gacha_seed: bool,
     gacha_hints: Vec<(String, PathBuf)>,
     gacha_http: Arc<dyn GachaHttp>,
+    hoyolab_http: Arc<dyn HoyoHttp>,
+    hoyolab_secrets: Arc<dyn SecretStore>,
 }
 
 impl Default for MockPlatform {
@@ -266,6 +269,8 @@ impl MockPlatform {
             gacha_seed: true,
             gacha_hints: Vec::new(),
             gacha_http: Arc::new(NoNet),
+            hoyolab_http: Arc::new(MockHoyoHttp::new()),
+            hoyolab_secrets: Arc::new(MemorySecretStore::with(mock_cookie())),
         }
     }
 
@@ -284,6 +289,19 @@ impl MockPlatform {
     /// Answer history API requests with `http` instead of failing (tests).
     pub fn with_gacha_http(mut self, http: Arc<dyn GachaHttp>) -> Self {
         self.gacha_http = http;
+        self
+    }
+
+    /// Start signed out of HoYoLAB (it is signed in with a fake cookie by default so the UI has
+    /// data).
+    pub fn without_hoyolab_seed(mut self) -> Self {
+        self.hoyolab_secrets = Arc::new(MemorySecretStore::new());
+        self
+    }
+
+    /// Answer HoYoLAB requests with `http` instead of the built-in fake account (tests).
+    pub fn with_hoyolab_http(mut self, http: Arc<dyn HoyoHttp>) -> Self {
+        self.hoyolab_http = http;
         self
     }
 
@@ -440,6 +458,14 @@ impl Platform for MockPlatform {
 
     fn gacha_http(&self) -> Arc<dyn GachaHttp> {
         self.gacha_http.clone()
+    }
+
+    fn hoyolab_http(&self) -> Arc<dyn HoyoHttp> {
+        self.hoyolab_http.clone()
+    }
+
+    fn hoyolab_secrets(&self) -> Arc<dyn SecretStore> {
+        self.hoyolab_secrets.clone()
     }
 
     fn gacha_mock_archives(&self) -> Vec<Archive> {

@@ -8,6 +8,9 @@
 //! respawn-probe --power <guid>       also activate a power plan, then restore
 //! respawn-probe --gacha-sync <game>  also run one Gacha history sync (hk4e, hkrpg or nap) into
 //!                                    a `respawn-probe-gacha` folder next to the exe
+//! respawn-probe --hoyolab-test       also ask HoYoLAB (accounts, real-time note, check-in status;
+//!                                    never signs in) with each request variant, cookie from the
+//!                                    environment variable RESPAWN_HOYOLAB_COOKIE (not stored)
 //! ```
 //! Writes `respawn-probe-<unix time>.txt` next to the exe and prints the same text. User names
 //! in paths are replaced with `<user>`.
@@ -20,6 +23,7 @@ use respawn_core::audio::{AudioAction, AudioBackend, AudioState, Flow};
 use respawn_core::gacha::locate::{InstallSource, Sources};
 use respawn_core::gacha::{self, GAMES, GachaGame, GachaStore, UreqHttp};
 use respawn_core::gamemode::{SysAction, SysState, SystemBackend};
+use respawn_core::hoyolab::{self, Variant};
 use respawn_core::model::{Game, Source};
 use respawn_core::pathutil::{is_within, path_components};
 use respawn_core::platform::Platform;
@@ -46,8 +50,9 @@ struct Report {
 
 impl Report {
     fn line(&mut self, s: impl AsRef<str>) {
-        // The history URL carries a secret: nothing leaves this function with an authkey in it.
-        let clean = redact::user_name(&gacha::redact(s.as_ref()));
+        // The history URL and the HoYoLAB cookie are secrets: nothing leaves this function with
+        // an authkey or a cookie value in it.
+        let clean = redact::user_name(&hoyolab::redact(&gacha::redact(s.as_ref())));
         println!("{clean}");
         let _ = writeln!(self.text, "{clean}");
     }
@@ -780,12 +785,100 @@ fn output_path(stamp: u64) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+const HOYOLAB_COOKIE_ENV: &str = "RESPAWN_HOYOLAB_COOKIE";
+
+/// What each HoYoLAB request variant answers, for every game. Reads the cookie from the
+/// environment, sends nothing but GET requests (the check-in is only asked for its status) and
+/// prints no cookie value, no nickname and only a masked game uid.
+fn hoyolab_test(r: &mut Report, now: u64) {
+    r.section("HoYoLAB test");
+    let Ok(text) = std::env::var(HOYOLAB_COOKIE_ENV) else {
+        r.line(format!(
+            "set {HOYOLAB_COOKIE_ENV} to the cookie text to run this"
+        ));
+        return;
+    };
+    let cookie = match hoyolab::Cookie::parse(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            r.line(format!(
+                "the cookie in {HOYOLAB_COOKIE_ENV} is unusable: {e}"
+            ));
+            return;
+        }
+    };
+    r.line(format!("cookie keys: {}", cookie.keys().join(", ")));
+    r.line(format!(
+        "user id: {}",
+        cookie.uid().map_or_else(|| "-".into(), hoyolab::mask)
+    ));
+    let http = hoyolab::UreqHoyo::new();
+    let mut rng = gacha::client::SplitMix::from_time();
+    for game in hoyolab::GAMES {
+        r.line(format!("-- {} ({}) --", game.name, game.key));
+        let mut role: Option<hoyolab::Role> = None;
+        for variant in Variant::ALL {
+            match hoyolab::fetch_roles_with(&http, game, variant, &cookie, now, &mut rng) {
+                Ok(roles) => {
+                    let shown: Vec<String> = roles
+                        .iter()
+                        .map(|x| {
+                            format!(
+                                "uid {} {} level {}",
+                                hoyolab::mask(&x.uid),
+                                x.region,
+                                x.level
+                            )
+                        })
+                        .collect();
+                    r.line(format!(
+                        "roles [{}]: ok, {} account(s) {}",
+                        variant.name(),
+                        roles.len(),
+                        shown.join("; ")
+                    ));
+                    if role.is_none() {
+                        role = roles.into_iter().next();
+                    }
+                }
+                Err(e) => r.line(format!("roles [{}]: {e}", variant.name())),
+            }
+        }
+        match &role {
+            Some(role) => {
+                for variant in Variant::ALL {
+                    match hoyolab::fetch_note_with(&http, game, variant, role, &cookie, now, &mut rng) {
+                        Ok(n) => r.line(format!(
+                            "note [{}]: ok, stamina {}/{}, full in {} s, {} expedition(s), daily {:?}",
+                            variant.name(),
+                            n.stamina.0,
+                            n.stamina.1,
+                            n.full_at.map_or(0, |t| t.saturating_sub(now)),
+                            n.expeditions.len(),
+                            n.daily
+                        )),
+                        Err(e) => r.line(format!("note [{}]: {e}", variant.name())),
+                    }
+                }
+            }
+            None => r.line("no account found: notes skipped"),
+        }
+        match hoyolab::check_info(&http, game, &cookie) {
+            Ok((signed, days)) => r.line(format!(
+                "check-in status (nothing sent): signed today {signed}, {days} day(s) this month"
+            )),
+            Err(e) => r.line(format!("check-in status: {e}")),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Args {
     set_default: Option<String>,
     hdr: Option<(String, bool)>,
     power: Option<String>,
     gacha_sync: Option<String>,
+    hoyolab_test: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -815,9 +908,10 @@ fn parse_args() -> Result<Args, String> {
                 }
                 out.gacha_sync = Some(key);
             }
+            "--hoyolab-test" => out.hoyolab_test = true,
             "-h" | "--help" => {
                 println!(
-                    "respawn-probe [--set-default <audio device id>] [--hdr <display id> on|off] [--power <plan guid>] [--gacha-sync hk4e|hkrpg|nap]"
+                    "respawn-probe [--set-default <audio device id>] [--hdr <display id> on|off] [--power <plan guid>] [--gacha-sync hk4e|hkrpg|nap] [--hoyolab-test]"
                 );
                 std::process::exit(0);
             }
@@ -870,6 +964,9 @@ fn main() {
         && let Some((game, install)) = gacha_found.iter().find(|(g, _)| g.key == key)
     {
         gacha_sync(&mut r, game, install.as_deref(), stamp);
+    }
+    if args.hoyolab_test {
+        hoyolab_test(&mut r, stamp);
     }
     if let Some(id) = args.set_default {
         set_default_roundtrip(&mut r, audio.as_mut(), &id);
