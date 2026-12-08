@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use respawn_core::scan::gog::GogUninstallEntry;
+use respawn_core::scan::UninstallEntry;
 
 /// Steam install folder: `HKCU\Software\Valve\Steam\SteamPath`, else
 /// `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`. Must exist on disk.
@@ -19,7 +19,7 @@ pub fn epic_manifest_dir() -> Option<PathBuf> {
 }
 
 /// Uninstall entries of all three hives (the GOG scanner picks out its own).
-pub fn gog_entries() -> Vec<GogUninstallEntry> {
+pub fn gog_entries() -> Vec<UninstallEntry> {
     imp::gog_entries()
 }
 
@@ -62,7 +62,7 @@ mod imp {
             .find(|p| p.is_dir())
     }
 
-    fn entries_under(hive: &Key, path: &str, out: &mut Vec<GogUninstallEntry>) {
+    fn entries_under(hive: &Key, path: &str, out: &mut Vec<UninstallEntry>) {
         let Ok(root) = hive.open(path) else {
             return;
         };
@@ -74,16 +74,17 @@ mod imp {
                 continue;
             };
             let get = |v: &str| key.get_string(v).ok().filter(|s| !s.trim().is_empty());
-            out.push(GogUninstallEntry {
+            out.push(UninstallEntry {
                 key_name: name,
                 publisher: get("Publisher"),
                 install_location: get("InstallLocation").map(|s| normalize_win_path(&s)),
                 display_name: get("DisplayName"),
+                uninstall_string: get("UninstallString"),
             });
         }
     }
 
-    pub fn gog_entries() -> Vec<GogUninstallEntry> {
+    pub fn gog_entries() -> Vec<UninstallEntry> {
         let mut out = Vec::new();
         entries_under(LOCAL_MACHINE, UNINSTALL, &mut out);
         entries_under(LOCAL_MACHINE, UNINSTALL_32, &mut out);
@@ -120,7 +121,7 @@ mod imp {
         None
     }
 
-    pub fn gog_entries() -> Vec<GogUninstallEntry> {
+    pub fn gog_entries() -> Vec<UninstallEntry> {
         Vec::new()
     }
 

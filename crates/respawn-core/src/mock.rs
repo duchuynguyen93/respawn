@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::audio::{
     AudioAction, AudioBackend, AudioDevice, AudioError, AudioSession, AudioState, Flow,
 };
+use crate::gamemode::{MockSystem, SystemBackend};
 use crate::model::{Cover, Game, GameId, Launch, Source};
 use crate::platform::{Platform, PlatformError};
 use crate::playtime::Session;
@@ -77,6 +78,8 @@ fn root_dir(source: Source) -> &'static str {
         Source::Steam => r"C:\Program Files (x86)\Steam\steamapps\common",
         Source::Epic => r"C:\Program Files\Epic Games",
         Source::Gog => r"C:\GOG Games",
+        Source::Ubisoft => r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games",
+        Source::Battlenet => r"C:\Program Files (x86)",
         Source::Manual => r"C:\Games",
     }
 }
@@ -216,6 +219,7 @@ struct MockProc {
 pub struct MockPlatform {
     games: Vec<Game>,
     audio: Arc<Mutex<AudioState>>,
+    system: MockSystem,
     procs: Mutex<Vec<MockProc>>,
     lifetime: Duration,
     data_dir: PathBuf,
@@ -241,6 +245,7 @@ impl MockPlatform {
                 .map(|i| mock_game(i, covers.as_ref()))
                 .collect(),
             audio: Arc::new(Mutex::new(mock_audio_state())),
+            system: MockSystem::new(),
             procs: Mutex::new(Vec::new()),
             lifetime: DEFAULT_PROCESS_LIFETIME,
             data_dir,
@@ -266,6 +271,11 @@ impl MockPlatform {
     /// Current fake audio state (for tests and the UI mock).
     pub fn audio_state(&self) -> AudioState {
         self.audio.lock().unwrap().clone()
+    }
+
+    /// The fake system the service sees through [`Platform::system`] (clones share state).
+    pub fn mock_system(&self) -> MockSystem {
+        self.system.clone()
     }
 
     /// Ends every fake game process now.
@@ -380,6 +390,10 @@ impl Platform for MockPlatform {
 
     fn audio(&self) -> Box<dyn AudioBackend> {
         Box::new(MockAudio::new(self.audio.clone()))
+    }
+
+    fn system(&self) -> Box<dyn SystemBackend> {
+        Box::new(self.system.clone())
     }
 
     fn data_dir(&self) -> PathBuf {

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::ScanOutcome;
+use super::{ScanOutcome, UninstallEntry};
 use crate::model::{Cover, Game, GameId, Launch, Source};
 
 // Format knowledge (GOG Galaxy installs register `<id>_is1` Uninstall keys and drop
@@ -14,18 +14,9 @@ const INFO_FILE_PREFIX: &str = "goggame-";
 const INFO_FILE_SUFFIX: &str = ".info";
 const TASK_FILE_TYPE: &str = "FileTask";
 
-/// One Uninstall registry key (HKLM/HKCU, including WOW6432Node), read by the Windows backend.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GogUninstallEntry {
-    pub key_name: String,
-    pub publisher: Option<String>,
-    pub install_location: Option<PathBuf>,
-    pub display_name: Option<String>,
-}
-
 /// Game id when the entry looks like a GOG install: key `^(\d+)_is1$`, publisher `GOG.com`,
 /// display name not starting with `GOGPACK`.
-pub fn gog_id_from_entry(e: &GogUninstallEntry) -> Option<String> {
+pub fn gog_id_from_entry(e: &UninstallEntry) -> Option<String> {
     let digits = e.key_name.strip_suffix(UNINSTALL_KEY_SUFFIX)?;
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -140,7 +131,7 @@ pub fn parse_goggame_info(json: &str, install_dir: &Path) -> Option<Game> {
     })
 }
 
-pub fn scan_gog(entries: &[GogUninstallEntry]) -> ScanOutcome {
+pub fn scan_gog(entries: &[UninstallEntry]) -> ScanOutcome {
     let mut out = ScanOutcome::default();
     for e in entries {
         let Some(id) = gog_id_from_entry(e) else {
@@ -169,12 +160,13 @@ pub fn scan_gog(entries: &[GogUninstallEntry]) -> ScanOutcome {
 mod tests {
     use super::*;
 
-    fn entry(key: &str, publisher: Option<&str>, name: Option<&str>) -> GogUninstallEntry {
-        GogUninstallEntry {
+    fn entry(key: &str, publisher: Option<&str>, name: Option<&str>) -> UninstallEntry {
+        UninstallEntry {
             key_name: key.into(),
             publisher: publisher.map(Into::into),
             install_location: None,
             display_name: name.map(Into::into),
+            ..Default::default()
         }
     }
 
@@ -271,11 +263,12 @@ mod tests {
         let good = t.path().join("Witcher");
         std::fs::create_dir_all(&good).unwrap();
         std::fs::write(good.join("goggame-1207658924.info"), INFO).unwrap();
-        let mk = |key: &str, loc: Option<PathBuf>| GogUninstallEntry {
+        let mk = |key: &str, loc: Option<PathBuf>| UninstallEntry {
             key_name: key.into(),
             publisher: Some("GOG.com".into()),
             install_location: loc,
             display_name: Some("x".into()),
+            ..Default::default()
         };
         let entries = [
             mk("1207658924_is1", Some(good.clone())),

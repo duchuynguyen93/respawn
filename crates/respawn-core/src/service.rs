@@ -1,11 +1,14 @@
 //! Background loop shared by the app and the tests: polls processes, records play sessions,
-//! switches audio profiles on and off, and executes commands from the UI.
+//! switches Game Mode and audio profiles on and off, and executes commands from the UI.
 //!
-//! On start the thread restores audio from a leftover `restore-point.json` (the app died),
-//! then scans the platform once. The UI keeps manual games itself: after every
-//! `ServiceEvent::Library` it merges and sends `SetGames`.
+//! On start the thread restores audio and Game Mode from leftover `restore-point.json` /
+//! `game-mode-restore.json` files (the app died), loads `manual-games.json` and the game
+//! metadata, then scans the platform once. Manual games are kept across rescans; the UI
+//! saves `manual-games.json` itself and sends the merged list with `SetGames`. Likewise
+//! `game-mode.json` and `library-meta.json` are saved by the UI, which tells the service
+//! with `SetGameMode` / `SetMeta`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,7 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::audio::{
     AudioAction, AudioBackend, AudioProfile, AudioState, Flow, ProfileEngine, RestorePoint, Trigger,
 };
-use crate::model::{Game, GameId, Source};
+use crate::gamemode::{
+    GameModeConfig, GameModeEngine, GameModeRestore, Protect, SysAction, SysState, SystemBackend,
+    game_mode_wanted,
+};
+use crate::model::{Game, GameId, GameMeta, Source};
 use crate::platform::Platform;
 use crate::playtime::Session;
 use crate::scan::ScanOutcome;
@@ -61,6 +68,14 @@ pub enum ServiceCommand {
     /// The merged game list (scans + manual games) used to recognise running games.
     SetGames(Vec<Game>),
     SetSettings(Settings),
+    /// Per-game metadata (only `game_mode` matters here).
+    SetMeta(HashMap<GameId, GameMeta>),
+    SetGameMode(GameModeConfig),
+    /// Answered by `ServiceEvent::System`.
+    RefreshSystem,
+    /// "Try now": enter (true) or leave (false) Game Mode regardless of games. Leaving only
+    /// ends a manual try; a game-driven Game Mode ends with its game.
+    GameModeTry(bool),
     SetAppVolume {
         exe_name: String,
         volume: f32,
@@ -87,6 +102,13 @@ pub enum ServiceEvent {
     SessionRecorded(Session),
     /// Ids of active audio profiles; sent when the set changes.
     ProfileActive(Vec<String>),
+    /// Sent when it changes. `manual`: started by `GameModeTry`, not by a game.
+    GameMode {
+        active: bool,
+        manual: bool,
+    },
+    /// Power plans, displays and the apps with a window (one per exe name).
+    System(SysState),
     Warning(String),
 }
 
@@ -151,8 +173,16 @@ struct Worker {
     config: ServiceConfig,
     events: Sender<ServiceEvent>,
     audio: Box<dyn AudioBackend>,
+    system: Box<dyn SystemBackend>,
     settings: Settings,
     games: Vec<Game>,
+    meta: HashMap<GameId, GameMeta>,
+    gm_config: GameModeConfig,
+    gm_engine: GameModeEngine,
+    gm_manual: bool,
+    last_gm: (bool, bool),
+    last_gm_restore: GameModeRestore,
+    last_system_error: Option<String>,
     profiles: Vec<AudioProfile>,
     tracker: Tracker,
     engine: ProfileEngine,
@@ -178,9 +208,13 @@ impl Worker {
         events: Sender<ServiceEvent>,
     ) -> Self {
         let audio = platform.audio();
+        let system = platform.system();
         let settings = store.load_settings();
-        let games = flatten(&store.load_library_cache());
+        let mut games = flatten(&store.load_library_cache());
+        games.extend(store.load_manual_games());
         let profiles = store.load_profiles();
+        let meta = store.load_meta();
+        let gm_config = store.load_game_mode();
         let tracker = Tracker::new(config.debounce_polls, config.min_session_secs);
         Worker {
             platform,
@@ -188,8 +222,16 @@ impl Worker {
             config,
             events,
             audio,
+            system,
             settings,
             games,
+            meta,
+            gm_config,
+            gm_engine: GameModeEngine::new(),
+            gm_manual: false,
+            last_gm: (false, false),
+            last_gm_restore: GameModeRestore::default(),
+            last_system_error: None,
             profiles,
             tracker,
             engine: ProfileEngine::new(),
@@ -220,6 +262,7 @@ impl Worker {
 
     fn run(mut self, rx: Receiver<ServiceCommand>) {
         self.recover_after_crash();
+        self.recover_game_mode();
         self.update_watch_names();
         self.rescan();
         let mut next_poll = Instant::now();
@@ -252,6 +295,21 @@ impl Worker {
             Err(e) => self.warn(format!("audio: cannot read state for recovery: {e}")),
         }
         self.store.clear_restore_point();
+    }
+
+    /// A leftover `game-mode-restore.json`: put things back, launch nothing.
+    fn recover_game_mode(&mut self) {
+        let Some(restore) = self.store.load_game_mode_restore() else {
+            return;
+        };
+        match self.system.state() {
+            Ok(state) => {
+                let actions = crate::gamemode::recover(&restore, &state);
+                self.apply_system(&actions);
+            }
+            Err(e) => self.warn(format!("game mode: cannot read state for recovery: {e}")),
+        }
+        self.store.clear_game_mode_restore();
     }
 
     fn update_watch_names(&mut self) {
@@ -340,6 +398,16 @@ impl Worker {
                 self.poll_now = true;
             }
             ServiceCommand::SetSettings(s) => self.settings = s.sanitized(),
+            ServiceCommand::SetMeta(m) => {
+                self.meta = m;
+                self.poll_now = true;
+            }
+            ServiceCommand::SetGameMode(c) => {
+                self.gm_config = c;
+                self.poll_now = true;
+            }
+            ServiceCommand::RefreshSystem => self.emit_system(),
+            ServiceCommand::GameModeTry(on) => self.game_mode_try(on),
             ServiceCommand::SetAppVolume { exe_name, volume } => {
                 self.apply(&[AudioAction::SetAppVolume { exe_name, volume }]);
                 self.publish_audio();
@@ -390,6 +458,7 @@ impl Worker {
             self.last_running = running.clone();
             self.emit(ServiceEvent::Running(running));
         }
+        self.update_game_mode();
         self.update_profiles();
     }
 
@@ -444,6 +513,151 @@ impl Worker {
         self.apply(&actions);
     }
 
+    fn apply_system(&mut self, actions: &[SysAction]) {
+        for a in actions {
+            if let Err(e) = self.system.apply(a) {
+                self.warn(format!("game mode: {a:?}: {e}"));
+            }
+        }
+    }
+
+    /// Fresh system state, `None` (and one warning per distinct error) when unreadable.
+    fn read_system(&mut self) -> Option<SysState> {
+        match self.system.state() {
+            Ok(s) => {
+                self.last_system_error = None;
+                Some(s)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if self.last_system_error.as_deref() != Some(msg.as_str()) {
+                    self.warn(format!("game mode: {msg}"));
+                    self.last_system_error = Some(msg);
+                }
+                None
+            }
+        }
+    }
+
+    fn emit_system(&mut self) {
+        if let Some(state) = self.read_system() {
+            self.emit(ServiceEvent::System(state.ui_view()));
+        }
+    }
+
+    /// The running games' exes and folders: never closed or throttled.
+    fn protect(&self) -> Protect {
+        let mut p = Protect::default();
+        for (id, _) in self.tracker.running() {
+            let Some(game) = self.games.iter().find(|g| g.id == id) else {
+                continue;
+            };
+            if let Some(name) = game
+                .exe
+                .as_deref()
+                .and_then(|e| e.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+            {
+                p.exe_names.push(name);
+            }
+            if let Some(dir) = &game.install_dir {
+                p.dirs.push(dir.clone());
+            }
+        }
+        p
+    }
+
+    fn game_mode_wanted_now(&self) -> bool {
+        let default = GameMeta::default();
+        self.tracker
+            .running()
+            .iter()
+            .any(|(id, _)| game_mode_wanted(&self.gm_config, self.meta.get(id).unwrap_or(&default)))
+    }
+
+    /// Persists what Game Mode would have to undo, before anything is applied.
+    fn save_game_mode_restore(&mut self) {
+        let now = self.gm_engine.restore().clone();
+        if now == self.last_gm_restore {
+            return;
+        }
+        if now.is_empty() {
+            self.store.clear_game_mode_restore();
+        } else if let Err(e) = self.store.save_game_mode_restore(&now) {
+            log::warn!("cannot save game mode restore file: {e}");
+        }
+        self.last_gm_restore = now;
+    }
+
+    fn announce_game_mode(&mut self) {
+        let now = (self.gm_engine.is_active(), self.gm_manual);
+        if now != self.last_gm {
+            self.last_gm = now;
+            self.emit(ServiceEvent::GameMode {
+                active: now.0,
+                manual: now.1,
+            });
+            self.emit_system();
+        }
+    }
+
+    fn enter_game_mode(&mut self, manual: bool) {
+        let Some(state) = self.read_system() else {
+            return;
+        };
+        let protect = self.protect();
+        let actions = self.gm_engine.enter(&self.gm_config, &state, &protect);
+        self.gm_manual = manual;
+        self.save_game_mode_restore();
+        self.apply_system(&actions);
+        self.announce_game_mode();
+    }
+
+    fn exit_game_mode(&mut self) {
+        // Unreadable state: assume nothing changed under us and undo blindly is impossible,
+        // so keep the mode (and the restore file) for the next poll.
+        let Some(state) = self.read_system() else {
+            return;
+        };
+        let system = &self.system;
+        let actions = self.gm_engine.exit(&state, &|p| system.exe_exists(p));
+        self.gm_manual = false;
+        self.apply_system(&actions);
+        self.save_game_mode_restore();
+        self.announce_game_mode();
+    }
+
+    fn game_mode_try(&mut self, on: bool) {
+        if on {
+            if !self.gm_engine.is_active() {
+                self.enter_game_mode(true);
+            }
+        } else if self.gm_engine.is_active() && self.gm_manual {
+            self.exit_game_mode();
+        }
+    }
+
+    /// Enter with the first wanted game, leave with the last one, in between throttle what
+    /// spawned meanwhile.
+    fn update_game_mode(&mut self) {
+        let wanted = self.game_mode_wanted_now();
+        let active = self.gm_engine.is_active();
+        if wanted && !active {
+            self.enter_game_mode(false);
+        } else if active && wanted && self.gm_manual {
+            // A real game started during "Try now": from here on it follows the game.
+            self.gm_manual = false;
+            self.announce_game_mode();
+        } else if active && !wanted && !self.gm_manual {
+            self.exit_game_mode();
+        } else if active && let Some(state) = self.read_system() {
+            let protect = self.protect();
+            let actions = self.gm_engine.reconcile(&self.gm_config, &state, &protect);
+            self.save_game_mode_restore();
+            self.apply_system(&actions);
+        }
+    }
+
     fn save_restore_point(&mut self) {
         let now = self.engine.restore_point().cloned();
         if now == self.last_restore {
@@ -467,6 +681,14 @@ impl Worker {
                 self.record(game, session);
             }
         }
+        // Quitting must not open apps again, so this restores without launching.
+        if self.gm_engine.is_active() {
+            if let Some(state) = self.read_system() {
+                let actions = self.gm_engine.shutdown(&state);
+                self.apply_system(&actions);
+            }
+            self.store.clear_game_mode_restore();
+        }
         if let Some(state) = self.read_audio() {
             let actions = self.engine.deactivate_all(&state, &self.profiles);
             self.apply(&actions);
@@ -480,6 +702,7 @@ mod tests {
     use super::*;
     use crate::audio::AppVolume;
     use crate::mock::MockPlatform;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const ELDEN: &str = "steam:1245620";
@@ -692,5 +915,258 @@ mod tests {
             .send(ServiceCommand::Launch(GameId("steam:nope".into())));
         rig.wait(|e| matches!(e, ServiceEvent::Warning(_)).then_some(()));
         rig.handle.shutdown();
+    }
+
+    const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const HIGH: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+    fn gm_config() -> GameModeConfig {
+        GameModeConfig {
+            enabled: false,
+            power_plan: Some(HIGH.into()),
+            hdr: crate::gamemode::HdrChoice::On,
+            close_apps: vec!["chrome.exe".into()],
+            throttle_apps: vec!["discord.exe".into()],
+            ..Default::default()
+        }
+    }
+
+    fn meta_for(id: &str, o: crate::gamemode::GameModeOverride) -> HashMap<GameId, GameMeta> {
+        HashMap::from([(
+            GameId(id.into()),
+            GameMeta {
+                game_mode: o,
+                ..Default::default()
+            },
+        )])
+    }
+
+    fn active_plan(p: &MockPlatform) -> String {
+        p.mock_system()
+            .snapshot()
+            .power_plans
+            .into_iter()
+            .find(|x| x.active)
+            .unwrap()
+            .guid
+    }
+
+    fn has_proc(p: &MockPlatform, name: &str) -> bool {
+        p.mock_system()
+            .snapshot()
+            .processes
+            .iter()
+            .any(|x| x.exe_name == name)
+    }
+
+    fn gm(active: bool, manual: bool) -> impl Fn(&ServiceEvent) -> Option<()> {
+        move |e| {
+            matches!(e, ServiceEvent::GameMode { active: a, manual: m } if *a == active && *m == manual).then_some(())
+        }
+    }
+
+    #[test]
+    fn game_mode_follows_the_game_and_runs_before_audio() {
+        use crate::gamemode::GameModeOverride::On;
+        let rig = rig_with(|_, store| {
+            store.save_game_mode(&gm_config()).unwrap();
+            store.save_meta(&meta_for(ELDEN, On)).unwrap();
+            store
+                .save_profiles(&[profile("p1", Trigger::Game(GameId(ELDEN.into())))])
+                .unwrap();
+        });
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+        rig.handle
+            .send(ServiceCommand::Launch(GameId(ELDEN.into())));
+        // Game Mode is announced before the audio profile.
+        let mut seen_gm = false;
+        rig.wait(|e| match e {
+            ServiceEvent::GameMode { active: true, .. } => {
+                seen_gm = true;
+                None
+            }
+            ServiceEvent::ProfileActive(a) if !a.is_empty() => {
+                assert!(seen_gm, "audio profile came before Game Mode");
+                Some(())
+            }
+            _ => None,
+        });
+        let sys = rig.platform.mock_system();
+        assert_eq!(active_plan(&rig.platform), HIGH);
+        assert!(sys.snapshot().displays[0].hdr_on);
+        assert!(!has_proc(&rig.platform, "chrome.exe"));
+        assert_eq!(sys.throttled(), [5002]);
+        let saved = rig.store.load_game_mode_restore().unwrap();
+        assert_eq!(saved.power_plan.as_deref(), Some(BALANCED));
+
+        rig.platform.stop_all();
+        rig.wait(gm(false, false));
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+        assert!(!sys.snapshot().displays[0].hdr_on);
+        assert!(has_proc(&rig.platform, "chrome.exe"));
+        assert!(sys.throttled().is_empty());
+        assert!(rig.store.load_game_mode_restore().is_none());
+    }
+
+    #[test]
+    fn override_and_global_switch_decide_per_game() {
+        use crate::gamemode::GameModeOverride::{Default, Off};
+        let rig = rig_with(|_, store| {
+            let mut c = gm_config();
+            c.enabled = true;
+            store.save_game_mode(&c).unwrap();
+            store.save_meta(&meta_for(ELDEN, Off)).unwrap();
+        });
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        rig.handle
+            .send(ServiceCommand::Launch(GameId(ELDEN.into())));
+        rig.wait(|e| matches!(e, ServiceEvent::Running(r) if !r.is_empty()).then_some(()));
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+        assert!(rig.store.load_game_mode_restore().is_none());
+
+        // Back to the global switch (on): the running game now wants Game Mode.
+        rig.handle
+            .send(ServiceCommand::SetMeta(meta_for(ELDEN, Default)));
+        rig.wait(gm(true, false));
+        assert_eq!(active_plan(&rig.platform), HIGH);
+        // Off again while the game still runs: leaves without waiting for the game.
+        rig.handle
+            .send(ServiceCommand::SetMeta(meta_for(ELDEN, Off)));
+        rig.wait(gm(false, false));
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+
+        // Global switch off, game on Default: not wanted.
+        rig.handle
+            .send(ServiceCommand::SetMeta(meta_for(ELDEN, Default)));
+        rig.wait(gm(true, false));
+        rig.handle
+            .send(ServiceCommand::SetGameMode(GameModeConfig::default()));
+        rig.wait(gm(false, false));
+    }
+
+    #[test]
+    fn manual_try_then_a_game_starts_and_ends() {
+        use crate::gamemode::GameModeOverride::On;
+        let rig = rig_with(|_, store| {
+            store.save_game_mode(&gm_config()).unwrap();
+            store.save_meta(&meta_for(ELDEN, On)).unwrap();
+        });
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        // Try and stop, no game involved.
+        rig.handle.send(ServiceCommand::GameModeTry(true));
+        rig.wait(gm(true, true));
+        assert_eq!(active_plan(&rig.platform), HIGH);
+        rig.handle.send(ServiceCommand::GameModeTry(false));
+        rig.wait(gm(false, false));
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+
+        // Try, then a game starts: it takes over, and the end of the game ends the mode.
+        rig.handle.send(ServiceCommand::GameModeTry(true));
+        rig.wait(gm(true, true));
+        rig.handle
+            .send(ServiceCommand::Launch(GameId(ELDEN.into())));
+        rig.wait(gm(true, false));
+        // "Stop" no longer applies: the game owns it now.
+        rig.handle.send(ServiceCommand::GameModeTry(false));
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(active_plan(&rig.platform), HIGH);
+        rig.platform.stop_all();
+        rig.wait(gm(false, false));
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+    }
+
+    #[test]
+    fn leftover_game_mode_restore_is_applied_without_launching() {
+        let rig = rig_with(|platform, store| {
+            let sys = platform.mock_system();
+            sys.clone()
+                .apply(&SysAction::SetPowerPlan(HIGH.into()))
+                .unwrap();
+            store
+                .save_game_mode_restore(&GameModeRestore {
+                    power_plan: Some(BALANCED.into()),
+                    closed: vec![PathBuf::from(r"C:\Apps\gone.exe")],
+                    throttled: vec![5002],
+                    ..Default::default()
+                })
+                .unwrap();
+        });
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+        assert!(rig.store.load_game_mode_restore().is_none());
+        let actions = rig.platform.mock_system().actions();
+        assert!(actions.contains(&SysAction::Throttle {
+            pid: 5002,
+            on: false
+        }));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SysAction::Launch { .. }))
+        );
+        assert!(!has_proc(&rig.platform, "gone.exe"));
+    }
+
+    #[test]
+    fn shutdown_during_game_mode_restores_without_reopening_apps() {
+        let rig = rig_with(|_, store| store.save_game_mode(&gm_config()).unwrap());
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        rig.handle.send(ServiceCommand::GameModeTry(true));
+        rig.wait(gm(true, true));
+        assert!(!has_proc(&rig.platform, "chrome.exe"));
+        assert!(rig.store.load_game_mode_restore().is_some());
+        rig.handle.shutdown();
+        assert_eq!(active_plan(&rig.platform), BALANCED);
+        assert!(!has_proc(&rig.platform, "chrome.exe"));
+        assert!(rig.platform.mock_system().throttled().is_empty());
+        assert!(rig.store.load_game_mode_restore().is_none());
+    }
+
+    #[test]
+    fn refresh_system_sends_windowed_apps_once_each() {
+        let rig = rig_with(|platform, _| {
+            let sys = platform.mock_system();
+            sys.add_process(r"C:\Chrome\chrome.exe", true);
+            sys.add_process(r"C:\Svc\background.exe", false);
+        });
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        rig.handle.send(ServiceCommand::RefreshSystem);
+        let s = rig.wait(|e| match e {
+            ServiceEvent::System(s) => Some(s.clone()),
+            _ => None,
+        });
+        let names: Vec<_> = s.processes.iter().map(|p| p.exe_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "chrome.exe",
+                "discord.exe",
+                "spotify.exe",
+                "obs64.exe",
+                "onedrive.exe"
+            ]
+        );
+        assert_eq!(s.power_plans.len(), 3);
+        assert_eq!(s.displays.len(), 2);
+    }
+
+    #[test]
+    fn manual_games_are_loaded_at_start_and_survive_rescans() {
+        let game = crate::manual_game_from_exe(Path::new(r"C:\Games\Foo\foo.exe"), None);
+        let id = game.id.clone();
+        let rig = rig_with(|_, store| store.save_manual_games(&[game]).unwrap());
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        rig.handle.send(ServiceCommand::Rescan);
+        rig.wait(|e| matches!(e, ServiceEvent::Library(_)).then_some(()));
+        // The mock cannot start it, but the service knows the game: the error is the
+        // platform's, not "unknown game".
+        rig.handle.send(ServiceCommand::Launch(id));
+        let w = rig.wait(|e| match e {
+            ServiceEvent::Warning(w) => Some(w.clone()),
+            _ => None,
+        });
+        assert!(!w.contains("unknown game"), "{w}");
     }
 }

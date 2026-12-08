@@ -33,6 +33,8 @@ fn source_letter(source: Source) -> &'static str {
         Source::Steam => "S",
         Source::Epic => "E",
         Source::Gog => "G",
+        Source::Ubisoft => "U",
+        Source::Battlenet => "B",
         Source::Manual => "M",
     }
 }

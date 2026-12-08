@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod covers;
+pub mod gamemode;
 pub mod library;
 pub mod mock;
 pub mod model;
@@ -20,12 +21,18 @@ pub use audio::{
     AppVolume, AudioAction, AudioBackend, AudioDevice, AudioError, AudioProfile, AudioSession,
     AudioState, Flow, ProfileEngine, RestorePoint, Trigger,
 };
+pub use gamemode::{
+    Display, GameModeConfig, GameModeEngine, GameModeOverride, GameModeRestore, HdrChoice,
+    MockSystem, NullSystem, PowerPlan, Protect, SysAction, SysError, SysProc, SysState,
+    SystemBackend, blocked_reason, game_mode_wanted,
+};
 pub use library::{Filter, Library, Sort, fold};
 pub use mock::{MockAudio, MockPlatform, mock_sessions};
 pub use model::{Cover, Game, GameId, GameMeta, Launch, Source};
 pub use platform::{Platform, PlatformError};
 pub use playtime::{PlayStats, Session, format_duration};
-pub use scan::ScanOutcome;
+pub use scan::manual::manual_game_from_exe;
+pub use scan::{ScanOutcome, UninstallEntry};
 pub use service::{Clock, Service, ServiceCommand, ServiceConfig, ServiceEvent, ServiceHandle};
 pub use store::{Settings, Store, StoreError};
 pub use watch::{ProcInfo, Tracker, WatchEvent};

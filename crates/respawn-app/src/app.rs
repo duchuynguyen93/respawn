@@ -683,6 +683,8 @@ impl RespawnApp {
                 self.refresh_visible();
             }
             ServiceEvent::ProfileActive(ids) => self.active_profiles = ids,
+            // Game Mode UI comes with the next step.
+            ServiceEvent::GameMode { .. } | ServiceEvent::System(_) => {}
             ServiceEvent::Warning(w) => {
                 self.warnings.push(w);
                 let extra = self.warnings.len().saturating_sub(WARNINGS_KEPT);

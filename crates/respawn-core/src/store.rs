@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::audio::{AudioProfile, RestorePoint};
+use crate::gamemode::{GameModeConfig, GameModeRestore};
 use crate::library::Sort;
-use crate::model::{GameId, GameMeta, Source};
+use crate::model::{Game, GameId, GameMeta, Source};
 use crate::playtime::Session;
 use crate::scan::ScanOutcome;
 
@@ -22,6 +23,9 @@ const CACHE: &str = "library-cache.json";
 const PROFILES: &str = "profiles.json";
 const RESTORE: &str = "restore-point.json";
 const SESSIONS: &str = "sessions.jsonl";
+const MANUAL_GAMES: &str = "manual-games.json";
+const GAME_MODE: &str = "game-mode.json";
+const GAME_MODE_RESTORE: &str = "game-mode-restore.json";
 
 pub const POLL_SECS_RANGE: std::ops::RangeInclusive<u32> = 2..=10;
 
@@ -174,6 +178,32 @@ impl Store {
         let _ = fs::remove_file(self.path(RESTORE));
     }
 
+    /// Games the user added by hand; the service merges them into every scan.
+    pub fn load_manual_games(&self) -> Vec<Game> {
+        self.read(MANUAL_GAMES)
+    }
+    pub fn save_manual_games(&self, g: &[Game]) -> Result<(), StoreError> {
+        self.write(MANUAL_GAMES, g)
+    }
+
+    pub fn load_game_mode(&self) -> GameModeConfig {
+        self.read(GAME_MODE)
+    }
+    pub fn save_game_mode(&self, c: &GameModeConfig) -> Result<(), StoreError> {
+        self.write(GAME_MODE, c)
+    }
+
+    /// Present only while Game Mode has changed something that is not undone yet.
+    pub fn load_game_mode_restore(&self) -> Option<GameModeRestore> {
+        self.read_opt(GAME_MODE_RESTORE)
+    }
+    pub fn save_game_mode_restore(&self, r: &GameModeRestore) -> Result<(), StoreError> {
+        self.write(GAME_MODE_RESTORE, r)
+    }
+    pub fn clear_game_mode_restore(&self) {
+        let _ = fs::remove_file(self.path(GAME_MODE_RESTORE));
+    }
+
     pub fn append_session(&self, s: &Session) -> Result<(), StoreError> {
         fs::create_dir_all(&self.dir)?;
         let mut f = OpenOptions::new()
@@ -296,6 +326,42 @@ mod tests {
         assert_eq!(s.load_restore_point(), Some(rp));
         s.clear_restore_point();
         assert!(s.load_restore_point().is_none());
+    }
+
+    #[test]
+    fn manual_games_and_game_mode_round_trip() {
+        use crate::gamemode::HdrChoice;
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path());
+        assert!(s.load_manual_games().is_empty());
+        let games = vec![
+            crate::manual_game_from_exe(Path::new(r"C:\G\a.exe"), Some("A".into())),
+            crate::manual_game_from_exe(Path::new(r"C:\G\b.exe"), None),
+        ];
+        s.save_manual_games(&games).unwrap();
+        assert_eq!(s.load_manual_games(), games);
+
+        assert_eq!(s.load_game_mode(), GameModeConfig::default());
+        let c = GameModeConfig {
+            enabled: true,
+            hdr: HdrChoice::On,
+            close_apps: vec!["chrome.exe".into()],
+            ..Default::default()
+        };
+        s.save_game_mode(&c).unwrap();
+        assert_eq!(s.load_game_mode(), c);
+
+        assert!(s.load_game_mode_restore().is_none());
+        let r = GameModeRestore {
+            power_plan: Some("g".into()),
+            hdr: vec![("d".into(), true)],
+            closed: vec![PathBuf::from("x.exe")],
+            throttled: vec![7],
+        };
+        s.save_game_mode_restore(&r).unwrap();
+        assert_eq!(s.load_game_mode_restore(), Some(r));
+        s.clear_game_mode_restore();
+        assert!(s.load_game_mode_restore().is_none());
     }
 
     #[test]

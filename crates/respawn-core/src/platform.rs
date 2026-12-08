@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::audio::AudioBackend;
+use crate::gamemode::{NullSystem, SystemBackend};
 use crate::model::Launch;
 use crate::scan::ScanOutcome;
 use crate::store::Settings;
@@ -24,6 +25,11 @@ pub trait Platform: Send + Sync {
     fn processes(&self) -> Vec<ProcInfo>;
     /// A backend for the calling thread (on Windows, COM is per thread).
     fn audio(&self) -> Box<dyn AudioBackend>;
+    /// Power plan, HDR, closing and throttling apps for Game Mode. Created on the service
+    /// thread. Platforms without support keep the default, which does nothing.
+    fn system(&self) -> Box<dyn SystemBackend> {
+        Box::new(NullSystem)
+    }
     fn data_dir(&self) -> PathBuf;
     /// Local time zone offset east of UTC, used to cut play-time days.
     fn utc_offset_secs(&self) -> i64 {
