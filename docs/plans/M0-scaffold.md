@@ -212,3 +212,40 @@ Commit local được; KHÔNG tạo repo GitHub, KHÔNG push.
   Settings, tiếng Việt) bằng `screencapture -l <windowId>` vào `/private/tmp/claude-501/s/595562617064/scratchpad/respawn/`
   và TỰ ĐỌC ảnh: chữ hiện, bìa placeholder đẹp, lưới không vỡ, tiếng Việt có dấu đúng.
 - Ghi mục "Kết quả" cuối file này: API dùng được, chỗ lệch plan, việc chưa làm.
+
+## Kết quả (respawn-app, giao diện GPUI)
+
+Kiểm chứng: macOS, `cargo test --workspace` xanh (app 9 test: i18n 4, covers 5), clippy `--all-targets -D warnings` và
+`fmt --check` sạch. Ảnh chụp thật ở scratchpad: library, library-selected, playing, audio, audio-editor, settings,
+library-vi, settings-vi, library-covers (bìa jpg thật qua `RESPAWN_MOCK_COVERS`).
+
+### API dùng được
+- Ảnh bìa: `RenderImage::new(vec![image::Frame])` (BGRA, đổi kênh tay) → `img(Arc<RenderImage>)` + `.rounded()` trên chính `img`;
+  decode + `resize_to_fill(312, 468)` trên `background_executor`, LRU 160 (`covers.rs`).
+- Gradient placeholder: `linear_gradient(angle, linear_color_stop(..), ..)` dùng được với `.bg()`.
+- Ô nhập: `InputState::new(window, cx).placeholder(..)`, `Input::new(&state).appearance(false).bordered(false)`;
+  `set_value` không phát `InputEvent` (không lo vòng lặp); `InputEvent::{Change, PressEnter, Blur}`.
+- `Switch::disabled` qua trait `Disableable`; `uniform_list` cho lưới ảo hoá; `cx.on_app_quit` để `service.shutdown()`.
+- Slider tự vẽ (`ui/widgets.rs::slider`): kéo thả định tuyến theo kiểu giá trị kéo nên mọi slider dùng chung `SliderDrag(key)`
+  và so `key`; cell bounds tạo mới mỗi frame là đủ (handler luôn thuộc frame vừa vẽ).
+- Phím tắt: `KeyBinding::new("cmd-k"/"ctrl-k", FocusSearch, None)`; chuỗi "secondary-k" KHÔNG hợp lệ (panic).
+- Cửa sổ GPUI có thêm một cửa sổ phụ 500x500 trắng không tên; khi chụp phải chọn cửa sổ theo tên "Respawn".
+
+### Lệch plan / tự quyết
+- Nhận sự kiện service bằng vòng timer 100ms + `try_recv` (std mpsc không có waker; tránh thêm dependency làm đổi Cargo.lock);
+  cùng vòng đó vẽ lại đồng hồ banner mỗi giây và tắt toast.
+- Gắn audio profile vào game: lõi chỉ kích hoạt theo `Trigger`, nên chọn profile trong panel chi tiết đồng thời đặt
+  `trigger = Game(id)` của profile, và `GameMeta::audio_profile` luôn được đồng bộ theo trigger (`sync_profile_meta`).
+- Dropdown (profile, trigger game, thiết bị, thêm app) là danh sách mở tại chỗ tự vẽ, không dùng Select/Popover.
+- Thêm so với plan (theo DESIGN): ô sửa thư mục Steam, "Copy diagnostics", hàng thiết bị vào (mic), "Unhide all" (game ẩn
+  cần đường quay lại), phím ⌘K/Ctrl K.
+- Seed dữ liệu mẫu khi thư mục dữ liệu mới: phiên chơi giả, 3 game yêu thích, 2 audio profile ("HS80 Game", "Stream Mode").
+- `logging.rs` ghi `respawn.log` trong thư mục dữ liệu (Store của Respawn không có `log_path/cache_dir`).
+- Bìa lớn trong panel chi tiết rộng 240 (không phải trọn 328) để vừa 860px mà ít phải cuộn.
+
+### Chưa làm
+- Kéo slider gửi `SetAppVolume` mỗi lần đổi (chưa throttle; backend COM thật nên xem lại ở M1); sự kiện `Audio` trả về có thể làm
+  thumb giật nhẹ khi đang kéo.
+- Close-to-tray / Start with Windows chỉ lưu cờ (disable trên Mac), chưa có tác dụng thật.
+- Không tải bìa từ mạng (`Cover.remote`); chưa kiểm trên Windows (chỉ CI).
+- Chưa có thanh cuộn hiển thị cho lưới; editor/detail chưa xử lý game đang bị lọc mất.
