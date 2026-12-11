@@ -18,6 +18,24 @@ Status: early development (M0, runs on a mock platform on macOS/Linux).
     cargo test --workspace
     cargo run -p respawn-app
 
+## Install
+
+Download `respawn-<version>-windows-x64-setup.exe` from the
+[Releases page](https://github.com/duchuynguyen93/respawn/releases), or from the `respawn-release`
+artifact of a run of the [release workflow](https://github.com/duchuynguyen93/respawn/actions/workflows/release.yml)
+(also contains a portable zip). It installs for the current user only, no administrator rights needed.
+
+The build is not code-signed, so Windows SmartScreen may show "Windows protected your PC".
+Click **More info**, then **Run anyway**.
+
+Where things are kept:
+
+- Settings and library data: `%LOCALAPPDATA%\Respawn`.
+- Save backups: `Documents\Respawn Backups` by default (you can pick another folder in Settings).
+
+Uninstalling removes the program and the "Start with Windows" entry, but **keeps both folders above**,
+so your data and backups survive. Delete them by hand if you want them gone.
+
 ## Credits
 
 - Save game locations come from the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest)

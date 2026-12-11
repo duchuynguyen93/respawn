@@ -725,14 +725,17 @@ mod tests {
         cfg.include_config = true;
         cfg.extra_paths = BTreeMap::from([(
             "steam:1".to_string(),
-            vec![PathBuf::from("/my/own/saves"), PathBuf::from("relative/x")],
+            vec![
+                PathBuf::from("C:/my/own/saves"),
+                PathBuf::from("relative/x"),
+            ],
         )]);
         assert_eq!(
             patterns_for(&g, &[&en], &cfg, &e),
             [
                 format!("{roam}/G/saves"),
                 format!("{roam}/G/settings.ini"),
-                "/my/own/saves".to_string()
+                "C:/my/own/saves".to_string()
             ]
         );
     }
@@ -830,18 +833,21 @@ mod tests {
 
     #[test]
     fn covers_matches_patterns_and_their_children() {
-        let p = "/home/u/AppData/Roaming/G/*/saves";
+        let p = "C:/Users/u/AppData/Roaming/G/*/saves";
         assert!(covers(
             p,
-            Path::new("/home/u/AppData/Roaming/G/slot1/saves/a.sav")
+            Path::new("C:/Users/u/AppData/Roaming/G/slot1/saves/a.sav")
         ));
-        assert!(covers(p, Path::new("/HOME/u/appdata/roaming/g/x/SAVES")));
-        assert!(!covers(p, Path::new("/home/u/AppData/Roaming/G/x/other/a")));
-        assert!(!covers(p, Path::new("/home/u/AppData/Roaming/G/saves")));
-        assert!(covers("/a/**/c", Path::new("/a/b/b/c/d")));
-        assert!(covers("/a/**/c", Path::new("/a/c")));
-        assert!(!covers("/a/b", Path::new("/a")));
-        assert!(!covers("/a/b", Path::new("/other/a/b")));
+        assert!(covers(p, Path::new("C:/USERS/u/appdata/roaming/g/x/SAVES")));
+        assert!(!covers(
+            p,
+            Path::new("C:/Users/u/AppData/Roaming/G/x/other/a")
+        ));
+        assert!(!covers(p, Path::new("C:/Users/u/AppData/Roaming/G/saves")));
+        assert!(covers("C:/a/**/c", Path::new("C:/a/b/b/c/d")));
+        assert!(covers("C:/a/**/c", Path::new("C:/a/c")));
+        assert!(!covers("C:/a/b", Path::new("C:/a")));
+        assert!(!covers("C:/a/b", Path::new("C:/other/a/b")));
         assert!(covers(
             "C:/Users/u/Saves",
             Path::new(r"c:\users\U\saves\x.sav")
