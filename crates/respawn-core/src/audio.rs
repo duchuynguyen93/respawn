@@ -35,10 +35,137 @@ pub struct AudioSession {
     pub muted: bool,
 }
 
+/// The three Windows default-device roles. Respawn sets all three when a profile switches a
+/// device, but the user may have given each a different device, so each is read and put back
+/// on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Role {
+    Console,
+    Multimedia,
+    Communications,
+}
+
+pub const ROLES: [Role; 3] = [Role::Console, Role::Multimedia, Role::Communications];
+
+/// The default device of each role for one flow. `None`: no default, or not recorded.
+///
+/// Old files (`restore-point.json` from before the roles were split) hold one device id, or
+/// null, per flow: that id is read as the device of all three roles, which is what the old
+/// restore did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RoleDefaultsRepr")]
+pub struct RoleDefaults {
+    pub console: Option<String>,
+    pub multimedia: Option<String>,
+    pub communications: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RoleDefaultsRepr {
+    Legacy(Option<String>),
+    Roles {
+        #[serde(default)]
+        console: Option<String>,
+        #[serde(default)]
+        multimedia: Option<String>,
+        #[serde(default)]
+        communications: Option<String>,
+    },
+}
+
+impl From<RoleDefaultsRepr> for RoleDefaults {
+    fn from(r: RoleDefaultsRepr) -> Self {
+        match r {
+            RoleDefaultsRepr::Legacy(id) => RoleDefaults {
+                console: id.clone(),
+                multimedia: id.clone(),
+                communications: id,
+            },
+            RoleDefaultsRepr::Roles {
+                console,
+                multimedia,
+                communications,
+            } => RoleDefaults {
+                console,
+                multimedia,
+                communications,
+            },
+        }
+    }
+}
+
+impl RoleDefaults {
+    /// The same device for every role.
+    pub fn all(id: impl Into<String>) -> Self {
+        let id = id.into();
+        RoleDefaults {
+            console: Some(id.clone()),
+            multimedia: Some(id.clone()),
+            communications: Some(id),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.console.is_none() && self.multimedia.is_none() && self.communications.is_none()
+    }
+
+    pub fn get(&self, role: Role) -> Option<&str> {
+        match role {
+            Role::Console => self.console.as_deref(),
+            Role::Multimedia => self.multimedia.as_deref(),
+            Role::Communications => self.communications.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, role: Role, id: Option<String>) {
+        match role {
+            Role::Console => self.console = id,
+            Role::Multimedia => self.multimedia = id,
+            Role::Communications => self.communications = id,
+        }
+    }
+}
+
+/// What to do so that `current` becomes `target` for one flow: only roles that have a target
+/// and differ are touched. All three roles moving to one device is a single `SetDefault`;
+/// otherwise each role is set on its own, so a role the user kept apart (headset for calls)
+/// is never overwritten with another role's device.
+pub fn plan_role_restore(
+    flow: Flow,
+    target: &RoleDefaults,
+    current: &RoleDefaults,
+) -> Vec<AudioAction> {
+    let todo: Vec<(Role, &str)> = ROLES
+        .into_iter()
+        .filter_map(|r| {
+            let id = target.get(r)?;
+            (current.get(r) != Some(id)).then_some((r, id))
+        })
+        .collect();
+    if todo.len() == ROLES.len() && todo.iter().all(|(_, id)| *id == todo[0].1) {
+        return vec![AudioAction::SetDefault {
+            device_id: todo[0].1.to_string(),
+            flow,
+        }];
+    }
+    todo.into_iter()
+        .map(|(role, id)| AudioAction::SetDefaultRole {
+            device_id: id.to_string(),
+            flow,
+            role,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioState {
     pub devices: Vec<AudioDevice>,
     pub sessions: Vec<AudioSession>,
+    /// Default device per role and flow. A flow that is missing here has the same device
+    /// (`AudioDevice::is_default`) for all roles.
+    #[serde(default)]
+    pub roles: HashMap<Flow, RoleDefaults>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,9 +198,25 @@ pub struct AudioProfile {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioAction {
-    SetDefault { device_id: String, flow: Flow },
-    SetAppVolume { exe_name: String, volume: f32 },
-    SetAppMute { exe_name: String, muted: bool },
+    /// Sets all three roles.
+    SetDefault {
+        device_id: String,
+        flow: Flow,
+    },
+    /// Sets one role only.
+    SetDefaultRole {
+        device_id: String,
+        flow: Flow,
+        role: Role,
+    },
+    SetAppVolume {
+        exe_name: String,
+        volume: f32,
+    },
+    SetAppMute {
+        exe_name: String,
+        muted: bool,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -99,6 +242,15 @@ impl AudioState {
         self.default_device(flow).map(|d| d.id.as_str())
     }
 
+    /// The default device of each role (the console one for all, when roles are not reported).
+    pub fn role_defaults(&self, flow: Flow) -> RoleDefaults {
+        self.roles.get(&flow).cloned().unwrap_or_else(|| {
+            self.default_id(flow)
+                .map(RoleDefaults::all)
+                .unwrap_or_default()
+        })
+    }
+
     /// Applies an action to this in-memory state (used by the mock backend and tests).
     pub fn apply_action(&mut self, action: &AudioAction) -> Result<(), AudioError> {
         match action {
@@ -113,6 +265,29 @@ impl AudioState {
                 for d in self.devices.iter_mut().filter(|d| d.flow == *flow) {
                     d.is_default = &d.id == device_id;
                 }
+                // All roles now have this device, which is what a missing entry means.
+                self.roles.remove(flow);
+            }
+            AudioAction::SetDefaultRole {
+                device_id,
+                flow,
+                role,
+            } => {
+                if !self
+                    .devices
+                    .iter()
+                    .any(|d| &d.id == device_id && d.flow == *flow)
+                {
+                    return Err(AudioError::NotFound(device_id.clone()));
+                }
+                let mut roles = self.role_defaults(*flow);
+                roles.set(*role, Some(device_id.clone()));
+                if *role == Role::Console {
+                    for d in self.devices.iter_mut().filter(|d| d.flow == *flow) {
+                        d.is_default = &d.id == device_id;
+                    }
+                }
+                self.roles.insert(*flow, roles);
             }
             AudioAction::SetAppVolume { exe_name, volume } => {
                 let mut hit = false;
@@ -151,30 +326,32 @@ impl AudioState {
 /// are recorded. Saved as `restore-point.json` so a crash does not leave the machine altered.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RestorePoint {
-    pub default_render: Option<String>,
-    pub default_capture: Option<String>,
+    #[serde(default)]
+    pub default_render: RoleDefaults,
+    #[serde(default)]
+    pub default_capture: RoleDefaults,
     /// exe name -> (volume, muted) before the first profile touched it.
     pub app_volumes: HashMap<String, (f32, bool)>,
 }
 
 impl RestorePoint {
     pub fn is_empty(&self) -> bool {
-        self.default_render.is_none()
-            && self.default_capture.is_none()
+        self.default_render.is_empty()
+            && self.default_capture.is_empty()
             && self.app_volumes.is_empty()
     }
 
-    fn slot(&mut self, flow: Flow) -> &mut Option<String> {
+    fn slot(&mut self, flow: Flow) -> &mut RoleDefaults {
         match flow {
             Flow::Render => &mut self.default_render,
             Flow::Capture => &mut self.default_capture,
         }
     }
 
-    fn slot_ref(&self, flow: Flow) -> Option<&String> {
+    fn slot_ref(&self, flow: Flow) -> &RoleDefaults {
         match flow {
-            Flow::Render => self.default_render.as_ref(),
-            Flow::Capture => self.default_capture.as_ref(),
+            Flow::Render => &self.default_render,
+            Flow::Capture => &self.default_capture,
         }
     }
 
@@ -182,14 +359,11 @@ impl RestorePoint {
     pub fn restore_actions(&self, state: &AudioState) -> Vec<AudioAction> {
         let mut out = Vec::new();
         for flow in [Flow::Render, Flow::Capture] {
-            if let Some(id) = self.slot_ref(flow)
-                && state.default_id(flow) != Some(id.as_str())
-            {
-                out.push(AudioAction::SetDefault {
-                    device_id: id.clone(),
-                    flow,
-                });
-            }
+            out.extend(plan_role_restore(
+                flow,
+                self.slot_ref(flow),
+                &state.role_defaults(flow),
+            ));
         }
         let mut exes: Vec<_> = self.app_volumes.keys().collect();
         exes.sort();
@@ -312,8 +486,8 @@ impl ProfileEngine {
             };
             let cur = state.default_id(flow);
             if cur != Some(dev.as_str()) {
-                if self.base.slot(flow).is_none() {
-                    *self.base.slot(flow) = cur.map(str::to_string);
+                if self.base.slot(flow).is_empty() {
+                    *self.base.slot(flow) = state.role_defaults(flow);
                 }
                 out.push(AudioAction::SetDefault {
                     device_id: dev.clone(),
@@ -342,20 +516,18 @@ impl ProfileEngine {
                 if device_of(&p, flow).is_none() {
                     continue;
                 }
+                // A profile that is still active set all roles to its device; the recorded
+                // original keeps each role's own device.
                 let target = self
                     .active
                     .iter()
                     .rev()
                     .find_map(|a| device_of(current(a, profiles), flow))
-                    .or_else(|| self.base.slot_ref(flow));
-                if let Some(t) = target
-                    && state.default_id(flow) != Some(t.as_str())
-                {
-                    out.push(AudioAction::SetDefault {
-                        device_id: t.clone(),
-                        flow,
-                    });
-                }
+                    .map_or_else(
+                        || self.base.slot_ref(flow).clone(),
+                        |d| RoleDefaults::all(d.as_str()),
+                    );
+                out.extend(plan_role_restore(flow, &target, &state.role_defaults(flow)));
             }
             for av in &p.volumes {
                 let exe = av.exe_name.to_lowercase();
@@ -382,7 +554,7 @@ impl ProfileEngine {
             // This profile's changes are meant to stay: they become the new original.
             for flow in FLOWS {
                 if let Some(d) = device_of(&p, flow) {
-                    *self.base.slot(flow) = Some(d.clone());
+                    *self.base.slot(flow) = RoleDefaults::all(d.as_str());
                 }
             }
             for av in &p.volumes {
@@ -485,6 +657,7 @@ mod tests {
                 dev("mic2", Flow::Capture, false),
             ],
             sessions: vec![sess(10, "discord.exe", 0.62), sess(11, "chrome.exe", 0.8)],
+            ..AudioState::default()
         }
     }
     fn profile(
@@ -547,7 +720,7 @@ mod tests {
             ]
         );
         let rp = e.restore_point().unwrap();
-        assert_eq!(rp.default_render.as_deref(), Some("hs"));
+        assert_eq!(rp.default_render, RoleDefaults::all("hs"));
         assert_eq!(rp.app_volumes["discord.exe"], (0.62, false));
         run(&mut st, &a);
         assert!(e.activate("game", &st, &ps).is_empty(), "already active");
@@ -777,5 +950,168 @@ mod tests {
         assert_eq!(render_default(&st), "hs");
         assert!((vol(&st, "discord.exe") - 0.62).abs() < 1e-6);
         assert!(back.restore_actions(&st).is_empty());
+    }
+
+    /// Speakers for everything but calls, which go to the headset.
+    fn split_state() -> AudioState {
+        let mut st = state();
+        for d in &mut st.devices {
+            if d.flow == Flow::Render {
+                d.is_default = d.id == "spk";
+            }
+        }
+        st.roles.insert(
+            Flow::Render,
+            RoleDefaults {
+                console: Some("spk".into()),
+                multimedia: Some("spk".into()),
+                communications: Some("hs".into()),
+            },
+        );
+        st
+    }
+
+    #[test]
+    fn restore_puts_each_role_back_on_its_own_device() {
+        let mut st = split_state();
+        let before = st.role_defaults(Flow::Render);
+        let ps = [profile("g", Some("mon"), &[], true)];
+        let mut e = ProfileEngine::new();
+        let a = e.activate("g", &st, &ps);
+        run(&mut st, &a);
+        assert_eq!(st.role_defaults(Flow::Render), RoleDefaults::all("mon"));
+        assert_eq!(e.restore_point().unwrap().default_render, before);
+        let off = e.deactivate("g", &st, &ps);
+        // The calls device is not overwritten with the speakers.
+        assert!(!off.is_empty());
+        run(&mut st, &off);
+        assert_eq!(st.role_defaults(Flow::Render), before);
+        assert_eq!(render_default(&st), "spk");
+        assert!(e.restore_point().is_none());
+    }
+
+    #[test]
+    fn crash_recovery_restores_each_role_from_the_file() {
+        let mut st = split_state();
+        let ps = [profile("g", Some("mon"), &[], true)];
+        let mut e = ProfileEngine::new();
+        let a = e.activate("g", &st, &ps);
+        run(&mut st, &a);
+        let json = serde_json::to_string(e.restore_point().unwrap()).unwrap();
+        let back: RestorePoint = serde_json::from_str(&json).unwrap();
+        let fix = back.restore_actions(&st);
+        run(&mut st, &fix);
+        assert_eq!(
+            st.role_defaults(Flow::Render),
+            back.default_render,
+            "back to the original roles"
+        );
+        assert_eq!(
+            st.role_defaults(Flow::Render).communications.as_deref(),
+            Some("hs")
+        );
+        assert!(back.restore_actions(&st).is_empty());
+    }
+
+    #[test]
+    fn plan_touches_only_roles_that_differ() {
+        let t = RoleDefaults {
+            console: Some("a".into()),
+            multimedia: Some("a".into()),
+            communications: Some("b".into()),
+        };
+        let all = RoleDefaults::all("x");
+        // Nothing to do when it already matches, or when there is no target.
+        assert!(plan_role_restore(Flow::Render, &t, &t).is_empty());
+        assert!(plan_role_restore(Flow::Render, &RoleDefaults::default(), &all).is_empty());
+        // Three roles, three different devices: per role.
+        let plan = plan_role_restore(Flow::Render, &t, &all);
+        assert_eq!(
+            plan,
+            [
+                AudioAction::SetDefaultRole {
+                    device_id: "a".into(),
+                    flow: Flow::Render,
+                    role: Role::Console
+                },
+                AudioAction::SetDefaultRole {
+                    device_id: "a".into(),
+                    flow: Flow::Render,
+                    role: Role::Multimedia
+                },
+                AudioAction::SetDefaultRole {
+                    device_id: "b".into(),
+                    flow: Flow::Render,
+                    role: Role::Communications
+                },
+            ]
+        );
+        // Only communications moved: only it is put back.
+        let mut cur = t.clone();
+        cur.communications = Some("x".into());
+        assert_eq!(
+            plan_role_restore(Flow::Capture, &t, &cur),
+            [AudioAction::SetDefaultRole {
+                device_id: "b".into(),
+                flow: Flow::Capture,
+                role: Role::Communications
+            }]
+        );
+        // One device for all three, all differing: one SetDefault.
+        assert_eq!(
+            plan_role_restore(Flow::Render, &RoleDefaults::all("a"), &all),
+            [AudioAction::SetDefault {
+                device_id: "a".into(),
+                flow: Flow::Render
+            }]
+        );
+    }
+
+    #[test]
+    fn restore_point_from_the_old_format_still_loads_and_restores() {
+        // Written before the roles were split: one id (or null) per flow.
+        let old = r#"{"default_render":"hs","default_capture":null,"app_volumes":{"discord.exe":[0.62,false]}}"#;
+        let rp: RestorePoint = serde_json::from_str(old).unwrap();
+        assert_eq!(rp.default_render, RoleDefaults::all("hs"));
+        assert!(rp.default_capture.is_empty());
+        assert!(!rp.is_empty());
+        let mut st = state();
+        st.apply_action(&AudioAction::SetDefault {
+            device_id: "spk".into(),
+            flow: Flow::Render,
+        })
+        .unwrap();
+        let fix = rp.restore_actions(&st);
+        run(&mut st, &fix);
+        assert_eq!(render_default(&st), "hs");
+        assert_eq!(st.role_defaults(Flow::Render), RoleDefaults::all("hs"));
+        // A missing flow, and a capture id, also load.
+        let rp: RestorePoint =
+            serde_json::from_str(r#"{"default_capture":"mic","app_volumes":{}}"#).unwrap();
+        assert_eq!(rp.default_capture, RoleDefaults::all("mic"));
+        assert!(rp.default_render.is_empty() && rp.app_volumes.is_empty());
+    }
+
+    #[test]
+    fn set_default_role_moves_only_that_role() {
+        let mut st = state();
+        st.apply_action(&AudioAction::SetDefaultRole {
+            device_id: "spk".into(),
+            flow: Flow::Render,
+            role: Role::Communications,
+        })
+        .unwrap();
+        let r = st.role_defaults(Flow::Render);
+        assert_eq!(r.communications.as_deref(), Some("spk"));
+        assert_eq!(r.console.as_deref(), Some("hs"));
+        assert_eq!(render_default(&st), "hs");
+        assert!(
+            st.apply_action(&AudioAction::SetDefaultRole {
+                device_id: "mic".into(),
+                flow: Flow::Render,
+                role: Role::Console,
+            })
+            .is_err()
+        );
     }
 }

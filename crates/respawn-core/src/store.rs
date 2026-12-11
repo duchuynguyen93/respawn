@@ -319,7 +319,7 @@ mod tests {
 
         assert!(s.load_restore_point().is_none());
         let rp = RestorePoint {
-            default_render: Some("x".into()),
+            default_render: crate::audio::RoleDefaults::all("x"),
             ..Default::default()
         };
         s.save_restore_point(&rp).unwrap();

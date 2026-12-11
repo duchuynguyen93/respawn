@@ -44,7 +44,8 @@ mod imp {
     use std::path::Path;
 
     use respawn_core::audio::{
-        AudioAction, AudioDevice, AudioError, AudioSession, AudioState, Flow,
+        AudioAction, AudioDevice, AudioError, AudioSession, AudioState, Flow, ROLES, Role,
+        RoleDefaults,
     };
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
@@ -131,9 +132,17 @@ mod imp {
         out
     }
 
-    fn default_id(en: &IMMDeviceEnumerator, flow: Flow) -> Option<String> {
+    fn role_of(role: Role) -> ERole {
+        match role {
+            Role::Console => eConsole,
+            Role::Multimedia => eMultimedia,
+            Role::Communications => eCommunications,
+        }
+    }
+
+    fn default_id(en: &IMMDeviceEnumerator, flow: Flow, role: Role) -> Option<String> {
         // SAFETY: plain COM call.
-        let dev = unsafe { en.GetDefaultAudioEndpoint(data_flow(flow), eConsole) }.ok()?;
+        let dev = unsafe { en.GetDefaultAudioEndpoint(data_flow(flow), role_of(role)) }.ok()?;
         device_id(&dev)
     }
 
@@ -238,7 +247,13 @@ mod imp {
         let en = enumerator()?;
         let mut state = AudioState::default();
         for flow in [Flow::Render, Flow::Capture] {
-            let default = default_id(&en, flow);
+            let mut roles = RoleDefaults::default();
+            for role in ROLES {
+                roles.set(role, default_id(&en, flow, role));
+            }
+            // `is_default` is the console role, as before.
+            let default = roles.console.clone();
+            state.roles.insert(flow, roles);
             for d in devices(&en, flow) {
                 state.devices.push(AudioDevice {
                     is_default: default.as_deref() == Some(d.id.as_str()),
@@ -252,10 +267,13 @@ mod imp {
         Ok(state)
     }
 
+    /// Sets `roles` of `flow` to the device. Some roles failing is logged; all failing is an
+    /// error.
     fn set_default(
         en: &IMMDeviceEnumerator,
         device_id: &str,
         flow: Flow,
+        roles: &[Role],
     ) -> Result<(), AudioError> {
         if !devices(en, flow).iter().any(|d| d.id == device_id) {
             return Err(AudioError::NotFound(device_id.to_string()));
@@ -263,12 +281,13 @@ mod imp {
         let policy = PolicyConfig::new().map_err(|e| backend("IPolicyConfig", e))?;
         let id = HSTRING::from(device_id);
         let mut failed = Vec::new();
-        for role in [eConsole, eMultimedia, eCommunications] {
-            if let Err(e) = policy.set_default_endpoint(PCWSTR(id.as_ptr()), ERole(role.0)) {
-                failed.push(format!("role {}: {e}", role.0));
+        for role in roles {
+            let r = role_of(*role);
+            if let Err(e) = policy.set_default_endpoint(PCWSTR(id.as_ptr()), ERole(r.0)) {
+                failed.push(format!("role {}: {e}", r.0));
             }
         }
-        if failed.len() == 3 {
+        if failed.len() == roles.len() {
             return Err(AudioError::Backend(format!(
                 "SetDefaultEndpoint failed ({})",
                 failed.join("; ")
@@ -284,7 +303,14 @@ mod imp {
         let _com = ComGuard::init(Apartment::Multi);
         let en = enumerator()?;
         match action {
-            AudioAction::SetDefault { device_id, flow } => set_default(&en, device_id, *flow),
+            AudioAction::SetDefault { device_id, flow } => {
+                set_default(&en, device_id, *flow, &ROLES)
+            }
+            AudioAction::SetDefaultRole {
+                device_id,
+                flow,
+                role,
+            } => set_default(&en, device_id, *flow, &[*role]),
             AudioAction::SetAppVolume { exe_name, volume } => {
                 for_matching(&en, exe_name, |s| {
                     // SAFETY: plain COM call; a null event context is allowed.

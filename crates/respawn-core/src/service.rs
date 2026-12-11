@@ -1001,7 +1001,7 @@ mod tests {
                 })
                 .unwrap();
             let point = RestorePoint {
-                default_render: Some("hs80".into()),
+                default_render: crate::audio::RoleDefaults::all("hs80"),
                 ..Default::default()
             };
             store.save_restore_point(&point).unwrap();

@@ -801,6 +801,8 @@ impl Worker {
             Err(e) => self.error(Some(game), SavesErrorKind::Io, e.to_string()),
         }
         self.send_backups(game, ctx);
+        // The panel shows "0 save files found" from this, also after an automatic backup.
+        self.send_locations(game, ctx);
     }
 
     fn restore_game(&mut self, game: &Game, zip: &Path, ctx: &Ctx) {

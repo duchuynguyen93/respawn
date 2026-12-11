@@ -309,7 +309,7 @@
 "saves.game_on" = "Sao lưu game này"
 "saves.loading" = "Đang tìm…"
 "saves.unknown" = "Respawn chưa biết game này để save ở đâu. Hãy thêm thư mục bằng tay."
-"saves.no_files" = "Chưa có file save nào."
+"saves.no_files" = "Tìm thấy 0 file save. Có thể game chưa lưu, hoặc lưu ở chỗ khác: thêm thư mục bằng tay."
 "saves.files" = "{n} file"
 "saves.too_large" = "Save quá lớn để sao lưu."
 "saves.backup_now" = "Sao lưu ngay"

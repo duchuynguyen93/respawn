@@ -309,7 +309,7 @@
 "saves.game_on" = "Back up this game"
 "saves.loading" = "Looking…"
 "saves.unknown" = "Respawn does not know where this game keeps its saves. Add the folder by hand."
-"saves.no_files" = "No save files yet."
+"saves.no_files" = "0 save files found. The game may not have saved yet, or keeps them somewhere else: add the folder by hand."
 "saves.files" = "{n} files"
 "saves.too_large" = "The saves are too large to back up."
 "saves.backup_now" = "Back up now"

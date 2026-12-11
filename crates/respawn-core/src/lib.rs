@@ -22,7 +22,7 @@ pub mod watch;
 
 pub use audio::{
     AppVolume, AudioAction, AudioBackend, AudioDevice, AudioError, AudioProfile, AudioSession,
-    AudioState, Flow, ProfileEngine, RestorePoint, Trigger,
+    AudioState, Flow, ProfileEngine, RestorePoint, Role, RoleDefaults, Trigger, plan_role_restore,
 };
 pub use gamemode::{
     Display, GameModeConfig, GameModeEngine, GameModeOverride, GameModeRestore, HdrChoice,

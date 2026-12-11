@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -234,8 +235,41 @@ fn newest_name(dir: &Path) -> Option<(String, u32)> {
         .max()
 }
 
+/// Zips that a restore is reading right now: rotation must not delete them.
+static RESTORING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Keeps a zip out of rotation until dropped.
+pub(super) struct RestoreGuard(PathBuf);
+
+impl RestoreGuard {
+    pub(super) fn new(zip: &Path) -> Self {
+        RESTORING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(zip.to_path_buf());
+        RestoreGuard(zip.to_path_buf())
+    }
+}
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        let mut v = RESTORING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = v.iter().position(|p| p == &self.0) {
+            v.remove(i);
+        }
+    }
+}
+
+fn is_being_restored(p: &Path) -> bool {
+    let v = RESTORING.lock().unwrap_or_else(PoisonError::into_inner);
+    v.iter().any(|r| {
+        r == p || matches!((fs::canonicalize(r), fs::canonicalize(p)), (Ok(a), Ok(b)) if a == b)
+    })
+}
+
 /// Deletes the oldest backups beyond `keep` (and the oldest safety copies beyond
-/// [`KEEP_BEFORE_RESTORE`]). Only files with this module's names are touched.
+/// [`KEEP_BEFORE_RESTORE`]). Only files with this module's names are touched, and never a
+/// zip that is being restored.
 pub fn rotate(dir: &Path, keep: usize) {
     let all = list(dir);
     for (kind, limit) in [
@@ -243,6 +277,9 @@ pub fn rotate(dir: &Path, keep: usize) {
         (BackupKind::BeforeRestore, KEEP_BEFORE_RESTORE),
     ] {
         for old in all.iter().filter(|b| b.kind == kind).skip(limit) {
+            if is_being_restored(&old.path) {
+                continue;
+            }
             if let Err(e) = fs::remove_file(&old.path) {
                 log::warn!("saves: cannot delete {}: {e}", old.path.display());
             }
@@ -286,6 +323,15 @@ fn same_as_latest(dir: &Path, files: &[ScannedFile]) -> bool {
 }
 
 pub fn backup(req: &BackupRequest) -> Result<BackupOutcome, SavesError> {
+    backup_with(req, true)
+}
+
+/// [`backup`], optionally without rotation. A restore makes its safety copy without it: the
+/// zip being restored is old, and rotation could count it out.
+pub(super) fn backup_with(
+    req: &BackupRequest,
+    rotate_after: bool,
+) -> Result<BackupOutcome, SavesError> {
     if req.scan.over_limit {
         return Ok(BackupOutcome::TooLarge);
     }
@@ -322,7 +368,9 @@ pub fn backup(req: &BackupRequest) -> Result<BackupOutcome, SavesError> {
         let _ = fs::remove_file(&part);
         return Err(e.into());
     }
-    rotate(req.dir, req.keep);
+    if rotate_after {
+        rotate(req.dir, req.keep);
+    }
     Ok(BackupOutcome::Created(BackupInfo {
         zip_bytes: fs::metadata(&final_path).map_or(0, |m| m.len()),
         created: manifest.created,
@@ -603,5 +651,24 @@ mod tests {
             panic!()
         };
         assert_eq!(info.files, 1);
+    }
+
+    /// SB-4: a zip that a restore is reading is never rotated away.
+    #[test]
+    fn rotation_skips_a_zip_being_restored() {
+        let r = rig();
+        for i in 0..4u64 {
+            touch(&r.saves.join("a.sav"), &format!("v{i}"));
+            run(&r, 1_800_000_000 + i * 60, 10, false);
+        }
+        let oldest = list(&r.dir).last().unwrap().path.clone();
+        {
+            let _guard = RestoreGuard::new(&oldest);
+            rotate(&r.dir, 1);
+            assert!(oldest.exists());
+            assert_eq!(list(&r.dir).len(), 2, "the newest and the protected one");
+        }
+        rotate(&r.dir, 1);
+        assert!(!oldest.exists());
     }
 }

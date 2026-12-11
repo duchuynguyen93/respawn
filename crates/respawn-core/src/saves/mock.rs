@@ -84,8 +84,10 @@ pub fn seed(base: &Path) -> SaveEnv {
             .collect();
         let _ = fs::write(p, body);
     };
+    // As on a real PC: `userdata` has the 32-bit account id, while Elden Ring names its folder
+    // under AppData with the SteamID64.
     let user = "76561198000000001";
-    let _ = fs::create_dir_all(base.join("Steam/userdata").join(user));
+    let _ = fs::create_dir_all(base.join("Steam/userdata/39734721"));
     file(
         home.join("AppData/Roaming/EldenRing")
             .join(user)

@@ -140,7 +140,7 @@ impl RespawnApp {
         let summary: Div = match loc {
             None => caption(self.tr("saves.loading"), theme::TEXT_3),
             Some(l) if !l.known => caption(self.tr("saves.unknown"), theme::TEXT_2),
-            Some(l) if l.files == 0 => caption(self.tr("saves.no_files"), theme::TEXT_2),
+            Some(l) if l.files == 0 => caption(self.tr("saves.no_files"), theme::WARN),
             Some(l) => div()
                 .flex()
                 .flex_row()

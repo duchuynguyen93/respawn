@@ -5,11 +5,14 @@
 //! 3. every destination in `manifest.json` must be an absolute path without `..` that one of
 //!    the game's current save patterns covers, and every entry name must be `files/<digits>`:
 //!    a doctored zip (the folder may be cloud-synced) cannot write anywhere else;
-//! 4. a "before restore" backup of what is on disk now is made first; if it cannot be made,
-//!    nothing is restored;
+//! 4. a "before restore" backup of what is on disk now is made first, and every destination
+//!    that exists must be in it; if it cannot be made, or lacks one (locked, over a size cap,
+//!    behind a link, past the walk budget), nothing is restored. That backup is not rotated,
+//!    so the zip being restored cannot be deleted by it;
 //! 5. each file is written to a temporary name next to its destination, its MD5 checked, then
 //!    renamed over the destination. Nothing is deleted.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,10 +22,10 @@ use zip::ZipArchive;
 
 use super::SavesError;
 use super::backup::{
-    BackupInfo, BackupKind, BackupManifest, BackupOutcome, BackupRequest, FileRecord, backup, hex,
-    read_manifest,
+    BackupInfo, BackupKind, BackupManifest, BackupOutcome, BackupRequest, FileRecord, RestoreGuard,
+    backup_with, hex, read_manifest,
 };
-use super::resolve::{covers, scan};
+use super::resolve::{covers, is_absolute_path_text, scan, text};
 
 pub struct RestoreRequest<'a> {
     pub game_id: &'a str,
@@ -66,7 +69,7 @@ pub fn validate(m: &BackupManifest, game_id: &str, patterns: &[String]) -> Resul
         if !is_entry_name(&f.entry) {
             return Err(SavesError::Unsafe(format!("bad entry name {}", f.entry)));
         }
-        if !p.is_absolute() && !f.path.starts_with('/') && f.path.as_bytes().get(1) != Some(&b':') {
+        if !is_absolute_path_text(&f.path) {
             return Err(SavesError::Unsafe(format!(
                 "not an absolute path: {}",
                 f.path
@@ -127,6 +130,26 @@ fn write_one(z: &mut ZipArchive<File>, rec: &FileRecord) -> Result<(), String> {
     result
 }
 
+fn key(p: &Path) -> String {
+    text(p).to_lowercase()
+}
+
+/// The files restore would overwrite: destinations that exist now (a folder is left alone).
+fn existing_targets(m: &BackupManifest) -> Vec<PathBuf> {
+    m.files
+        .iter()
+        .map(|f| PathBuf::from(&f.path))
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|md| !md.is_dir()))
+        .collect()
+}
+
+fn not_in_safety_copy(p: &Path) -> SavesError {
+    SavesError::Unsafe(format!(
+        "{} cannot be saved first (locked, too large or behind a link), so nothing was restored",
+        p.display()
+    ))
+}
+
 pub fn restore(req: &RestoreRequest) -> Result<RestoreReport, SavesError> {
     if req.game_running {
         return Err(SavesError::GameRunning);
@@ -141,27 +164,55 @@ pub fn restore(req: &RestoreRequest) -> Result<RestoreReport, SavesError> {
     }
     let manifest = read_manifest(req.zip)?;
     validate(&manifest, req.game_id, req.patterns)?;
+    let _guard = RestoreGuard::new(req.zip);
     let mut z = ZipArchive::new(File::open(req.zip)?)?;
     for f in &manifest.files {
         z.by_name(&f.entry)?;
     }
 
-    // Safety copy of what is on disk now.
+    // Safety copy of what is on disk now. Every file that restore would overwrite must be in
+    // it, or the old version would be gone for good.
     let now_scan = scan(req.patterns, req.install_dir);
-    let before = backup(&BackupRequest {
-        game_id: req.game_id,
-        title: req.title,
-        scan: &now_scan,
-        dir: req.dir,
-        now: req.now,
-        utc_offset: req.utc_offset,
-        keep: req.keep,
-        kind: BackupKind::BeforeRestore,
-        force: true,
-    })?;
+    let targets = existing_targets(&manifest);
+    let in_scan: HashSet<String> = now_scan.files.iter().map(|f| key(&f.path)).collect();
+    if let Some(p) = targets.iter().find(|p| !in_scan.contains(&key(p))) {
+        return Err(not_in_safety_copy(p));
+    }
+    let before = backup_with(
+        &BackupRequest {
+            game_id: req.game_id,
+            title: req.title,
+            scan: &now_scan,
+            dir: req.dir,
+            now: req.now,
+            utc_offset: req.utc_offset,
+            keep: req.keep,
+            kind: BackupKind::BeforeRestore,
+            force: true,
+        },
+        false,
+    )?;
     let before_restore = match before {
-        BackupOutcome::Created(info) => Some(info),
-        BackupOutcome::NothingToBackUp => None,
+        BackupOutcome::Created(info) => {
+            // `write_zip` leaves out a file it cannot open: check what really went in.
+            let saved: HashSet<String> = read_manifest(&info.path)?
+                .files
+                .iter()
+                .map(|f| key(Path::new(&f.path)))
+                .collect();
+            if let Some(p) = targets.iter().find(|p| !saved.contains(&key(p))) {
+                // Our own, incomplete copy: nothing is touched, so it goes too.
+                let _ = fs::remove_file(&info.path);
+                return Err(not_in_safety_copy(p));
+            }
+            Some(info)
+        }
+        BackupOutcome::NothingToBackUp => {
+            if let Some(p) = targets.first() {
+                return Err(not_in_safety_copy(p));
+            }
+            None
+        }
         BackupOutcome::TooLarge | BackupOutcome::Unchanged => return Err(SavesError::TooLarge),
     };
 
@@ -180,7 +231,7 @@ pub fn restore(req: &RestoreRequest) -> Result<RestoreReport, SavesError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::backup::{list, md5_file};
+    use super::super::backup::{backup, list, md5_file};
     use super::*;
     use std::io::Write;
     use zip::ZipWriter;
@@ -385,5 +436,179 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert_eq!(fs::read_to_string(r.saves.join("a.sav")).unwrap(), "alpha");
         assert!(!r.saves.join("a.sav.respawn-part").exists());
+    }
+
+    #[cfg(unix)]
+    fn lock(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn unlock(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// SB-1: a file that cannot be opened is left out of the safety copy; restore must not
+    /// overwrite it then.
+    #[cfg(unix)]
+    #[test]
+    fn restore_aborts_when_the_safety_copy_would_miss_a_file() {
+        let r = rig();
+        let info = make(&r, 1000);
+        touch(&r.saves.join("sub/b.sav"), "bravo, played on");
+        let a = r.saves.join("a.sav");
+        fs::write(&a, "alpha, played on").unwrap();
+        lock(&a); // open by Steam Cloud, antivirus, OneDrive...
+        if File::open(&a).is_ok() {
+            unlock(&a);
+            return; // running as root: the lock does nothing
+        }
+        let err = restore(&req(&r, &info.path, false, 2000)).unwrap_err();
+        unlock(&a);
+        let SavesError::Unsafe(msg) = &err else {
+            panic!("{err}");
+        };
+        assert!(msg.contains("a.sav"), "names the file: {msg}");
+        // Nothing was touched, and no safety copy was left behind.
+        assert_eq!(fs::read_to_string(&a).unwrap(), "alpha, played on");
+        assert_eq!(
+            fs::read_to_string(r.saves.join("sub/b.sav")).unwrap(),
+            "bravo, played on"
+        );
+        assert_eq!(list(&r.dir).len(), 1);
+    }
+
+    /// SB-1: every file locked: the safety copy comes out empty (`NothingToBackUp`) although
+    /// files exist.
+    #[cfg(unix)]
+    #[test]
+    fn restore_aborts_when_nothing_could_be_saved_but_files_exist() {
+        let r = rig();
+        let info = make(&r, 1000);
+        let (a, b) = (r.saves.join("a.sav"), r.saves.join("sub/b.sav"));
+        lock(&a);
+        lock(&b);
+        let locked = File::open(&a).is_err();
+        let res = restore(&req(&r, &info.path, false, 2000));
+        unlock(&a);
+        unlock(&b);
+        if !locked {
+            return;
+        }
+        assert!(matches!(res.unwrap_err(), SavesError::Unsafe(_)));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "alpha");
+        assert_eq!(list(&r.dir).len(), 1);
+    }
+
+    /// SB-1: a save folder behind a link is not scanned, yet restore would write through it.
+    #[cfg(unix)]
+    #[test]
+    fn restore_aborts_when_a_target_sits_behind_a_symlink() {
+        let r = rig();
+        let info = make(&r, 1000);
+        let elsewhere = r.saves.parent().unwrap().join("elsewhere");
+        fs::rename(r.saves.join("sub"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, r.saves.join("sub")).unwrap();
+        touch(&elsewhere.join("b.sav"), "bravo, played on");
+        let err = restore(&req(&r, &info.path, false, 2000)).unwrap_err();
+        assert!(matches!(err, SavesError::Unsafe(_)), "{err}");
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("b.sav")).unwrap(),
+            "bravo, played on"
+        );
+        assert_eq!(fs::read_to_string(r.saves.join("a.sav")).unwrap(), "alpha");
+    }
+
+    /// SB-4: restoring the oldest of three safety copies must not make it the fourth and
+    /// rotate it away.
+    #[test]
+    fn restore_never_deletes_the_zip_it_restores() {
+        let r = rig();
+        let mut zips = Vec::new();
+        for (i, t) in [1000u64, 1001, 1002].into_iter().enumerate() {
+            touch(&r.saves.join("a.sav"), &format!("v{i}"));
+            let sc = scan(&r.patterns, None);
+            let BackupOutcome::Created(info) = backup(&BackupRequest {
+                game_id: "steam:1",
+                title: "G",
+                scan: &sc,
+                dir: &r.dir,
+                now: t,
+                utc_offset: 0,
+                keep: 10,
+                kind: BackupKind::BeforeRestore,
+                force: true,
+            })
+            .unwrap() else {
+                panic!()
+            };
+            zips.push(info);
+        }
+        assert_eq!(list(&r.dir).len(), 3);
+        touch(&r.saves.join("a.sav"), "now");
+        let oldest = &zips[0].path;
+        let report = restore(&req(&r, oldest, false, 2000)).unwrap();
+        assert!(report.failed.is_empty());
+        assert!(oldest.exists(), "the restored zip is still there");
+        assert_eq!(fs::read_to_string(r.saves.join("a.sav")).unwrap(), "v0");
+        // The new safety copy is kept as well: restore does not rotate.
+        assert!(report.before_restore.unwrap().path.exists());
+        assert_eq!(list(&r.dir).len(), 4);
+    }
+
+    /// SB-5: `C:Users\..` is relative to the current folder of drive C:.
+    #[test]
+    fn drive_relative_manifest_paths_are_refused() {
+        let m = |path: &str| BackupManifest {
+            version: 1,
+            game: "steam:1".into(),
+            title: "G".into(),
+            created: 1,
+            kind: BackupKind::Auto,
+            files: vec![rec(path, "files/000000")],
+        };
+        let pats = vec!["C:/Users/u/Saves".to_string()];
+        assert!(validate(&m("C:/Users/u/Saves/a.sav"), "steam:1", &pats).is_ok());
+        assert!(validate(&m(r"c:\Users\u\Saves\a.sav"), "steam:1", &pats).is_ok());
+        for bad in [r"C:Users\u\Saves\a.sav", "C:Users/u/Saves/a.sav", "C:a.sav"] {
+            let err = validate(&m(bad), "steam:1", &pats).unwrap_err();
+            assert!(matches!(err, SavesError::Unsafe(_)), "{bad}");
+        }
+    }
+
+    /// SB-3: a Unity path through `..` is recorded without it, so restore accepts it.
+    #[test]
+    fn backup_of_a_path_with_dotdot_in_its_template_restores() {
+        use super::super::resolve::{SaveEnv, expand};
+        use crate::saves::manifest::{Entry, test_game};
+        let d = tempfile::tempdir().unwrap();
+        let low = d.path().join("home/AppData/LocalLow/Studio/G");
+        touch(&low.join("slot.sav"), "unity");
+        let env = SaveEnv {
+            win_local_app_data: Some(d.path().join("home/AppData/Local")),
+            ..SaveEnv::default()
+        };
+        let game = test_game(crate::model::Source::Steam, "1", "G");
+        let patterns = expand(
+            "<winLocalAppData>/../LocalLow/Studio/G",
+            &game,
+            &Entry::default(),
+            &env,
+        );
+        assert_eq!(patterns.len(), 1);
+        assert!(!patterns[0].contains(".."), "{patterns:?}");
+        let r = Rig {
+            dir: d.path().join("backups/steam_1"),
+            saves: low.clone(),
+            patterns,
+            _d: d,
+        };
+        let info = make(&r, 1000);
+        fs::write(low.join("slot.sav"), "ruined").unwrap();
+        let report = restore(&req(&r, &info.path, false, 2000)).unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read_to_string(low.join("slot.sav")).unwrap(), "unity");
     }
 }

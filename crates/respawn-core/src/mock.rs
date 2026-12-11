@@ -185,6 +185,7 @@ fn mock_audio_state() -> AudioState {
             sess(4003, "spotify.exe", "Spotify", 0.5),
             sess(4004, "steam.exe", "Steam", 1.0),
         ],
+        ..AudioState::default()
     }
 }
 

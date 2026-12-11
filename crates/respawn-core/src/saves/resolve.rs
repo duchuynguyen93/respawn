@@ -142,11 +142,12 @@ fn library_root(game: &Game) -> Option<PathBuf> {
     dir.parent().map(Path::to_path_buf)
 }
 
-fn text(p: &Path) -> String {
+pub(super) fn text(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-fn values(name: &str, game: &Game, entry: &Entry, env: &SaveEnv) -> Vec<String> {
+/// `in_userdata`: the placeholder sits right after `<root>/userdata/` in the template.
+fn values(name: &str, game: &Game, entry: &Entry, env: &SaveEnv, in_userdata: bool) -> Vec<String> {
     let one = |p: &Option<PathBuf>| p.iter().map(|p| text(p)).collect::<Vec<_>>();
     match name {
         "home" => one(&env.home),
@@ -184,8 +185,11 @@ fn values(name: &str, game: &Game, entry: &Entry, env: &SaveEnv) -> Vec<String> 
             .map(|(_, k)| k.to_string())
             .into_iter()
             .collect(),
+        // Steam's `userdata` folders are named with the 32-bit account id. Anywhere else the
+        // manifest means whatever the game names its per-user folder (Elden Ring uses the
+        // 17-digit SteamID64 under AppData), so any single folder name matches.
         "storeUserId" => {
-            let ids = if game.source == Source::Steam {
+            let ids = if in_userdata && game.source == Source::Steam {
                 env.steam_user_ids()
             } else {
                 Vec::new()
@@ -212,7 +216,10 @@ pub fn expand(template: &str, game: &Game, entry: &Entry, env: &SaveEnv) -> Vec<
         };
         let name = &rest[start + 1..start + len];
         let literal = &rest[..start];
-        let vals = values(name, game, entry, env);
+        // `rest` is a tail of `template`, so what lies before the `<` is known.
+        let before = &template[..template.len() - rest.len() + start];
+        let in_userdata = before.to_ascii_lowercase().ends_with("<root>/userdata/");
+        let vals = values(name, game, entry, env, in_userdata);
         if vals.is_empty() {
             return Vec::new();
         }
@@ -225,9 +232,37 @@ pub fn expand(template: &str, game: &Game, entry: &Entry, env: &SaveEnv) -> Vec<
     for o in &mut out {
         o.push_str(rest);
     }
+    // `<winLocalAppData>/../LocalLow/x` is `<home>/AppData/LocalLow/x`: keep no `..` in what is
+    // recorded, restore refuses paths that have one. A `..` that cannot be collapsed drops
+    // the template.
+    let mut out: Vec<String> = out.iter().filter_map(|o| collapse_parent(o)).collect();
     out.sort();
     out.dedup();
     out
+}
+
+/// Removes `x/..` pairs from a `/`-separated path, textually (no disk access). `None` when a
+/// `..` is left over (above the root, or after a wildcard, where it would mean something else).
+fn collapse_parent(p: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for (i, c) in p.split('/').enumerate() {
+        if c == ".." {
+            match out.last() {
+                // The first component is the root (`""` for `/`, `C:`): it stays.
+                Some(prev)
+                    if out.len() > 1 && *prev != ".." && !has_wild(prev) && *prev != "**" =>
+                {
+                    out.pop();
+                }
+                _ => return None,
+            }
+        } else if c == "." && i > 0 {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out.join("/"))
 }
 
 /// All save path patterns for `game`: manifest rules that apply, plus the user's own paths.
@@ -254,7 +289,25 @@ pub fn patterns_for(
     out
 }
 
-/// `/a/b` -> (`/`, [a, b]); `C:/a` -> (`C:/`, [a]). Relative paths are refused.
+/// The part after the disk of a Windows absolute path: a disk letter, `:` and a separator
+/// (`C:\a`, `C:/a`), or the same behind `\\?\` (`\\?\C:\a`). `None` for everything else, notably
+/// the drive-relative `C:a` (which Windows resolves against the current folder of drive C:),
+/// `/a` (no disk) and UNC paths. Pure text, so it can be checked on any OS.
+pub fn windows_disk_rest(p: &str) -> Option<&str> {
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+        .then(|| &p[3..])
+}
+
+/// True when `p` is an absolute path as restore accepts it: on Windows a disk and a root
+/// ([`windows_disk_rest`]); elsewhere (tests, the Mac build) also `/`-rooted.
+pub fn is_absolute_path_text(p: &str) -> bool {
+    windows_disk_rest(p).is_some() || (!cfg!(windows) && p.starts_with('/') && !p.starts_with("//"))
+}
+
+/// `/a/b` -> (`/`, [a, b]); `C:/a` -> (`C:/`, [a]). Relative paths, drive-relative ones
+/// (`C:a`) and, on Windows, `/`-rooted ones are refused.
 fn split_root(p: &str) -> Option<(PathBuf, Vec<String>)> {
     let p = p.replace('\\', "/");
     let comps = |s: &str| -> Vec<String> {
@@ -267,11 +320,10 @@ fn split_root(p: &str) -> Option<(PathBuf, Vec<String>)> {
     if p.starts_with("//") {
         None // UNC paths are not supported.
     } else if p.starts_with('/') {
-        Some((PathBuf::from("/"), comps(&p)))
-    } else if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
-        Some((PathBuf::from(format!("{}:/", b[0] as char)), comps(&p[2..])))
+        (!cfg!(windows)).then(|| (PathBuf::from("/"), comps(&p)))
     } else {
-        None
+        windows_disk_rest(&p)
+            .map(|rest| (PathBuf::from(format!("{}:/", b[0] as char)), comps(rest)))
     }
 }
 
@@ -350,11 +402,18 @@ pub struct SaveScan {
     pub over_limit: bool,
 }
 
-fn walk(dir: &Path, comps: &[String], out: &mut Vec<PathBuf>, budget: &mut usize) {
-    if *budget == 0 {
+/// Folders and files `walk` may still look at; `cut` is set when it ran out.
+struct Budget {
+    left: usize,
+    cut: bool,
+}
+
+fn walk(dir: &Path, comps: &[String], out: &mut Vec<PathBuf>, budget: &mut Budget) {
+    if budget.left == 0 {
+        budget.cut = true;
         return;
     }
-    *budget -= 1;
+    budget.left -= 1;
     let Some((c, rest)) = comps.split_first() else {
         out.push(dir.to_path_buf());
         return;
@@ -429,12 +488,26 @@ fn files_under(root: &Path, limit: usize) -> Vec<ScannedFile> {
     out
 }
 
+/// Folders and files looked at before `scan` gives up.
+const WALK_BUDGET: usize = 200_000;
+
 /// Looks at the disk. `install_dir` is the game's folder: a big folder inside it is skipped.
 pub fn scan(patterns: &[String], install_dir: Option<&Path>) -> SaveScan {
+    scan_with_budget(patterns, install_dir, WALK_BUDGET)
+}
+
+fn scan_with_budget(
+    patterns: &[String],
+    install_dir: Option<&Path>,
+    walk_budget: usize,
+) -> SaveScan {
     let mut result = SaveScan::default();
     let mut all: BTreeSet<ScannedFile> = BTreeSet::new();
     let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut budget = 200_000usize;
+    let mut budget = Budget {
+        left: walk_budget,
+        cut: false,
+    };
     for pat in patterns {
         let Some((start, comps)) = split_root(pat) else {
             continue;
@@ -469,6 +542,13 @@ pub fn scan(patterns: &[String], install_dir: Option<&Path>) -> SaveScan {
         if result.over_limit {
             break;
         }
+    }
+    if budget.cut {
+        // Files may be missing from the result: not a complete set, so not safe to back up.
+        result.over_limit = true;
+        result
+            .warnings
+            .push("stopped looking: the save patterns match too many folders".into());
     }
     result.total_bytes = all.iter().map(|f| f.size).sum();
     if result.total_bytes > MAX_TOTAL_BYTES {
@@ -767,5 +847,119 @@ mod tests {
             Path::new(r"c:\users\U\saves\x.sav")
         ));
         assert!(!covers("relative", Path::new("relative/x")));
+    }
+
+    /// SB-2: only `<root>/userdata/<storeUserId>` holds Steam's 32-bit account ids.
+    #[test]
+    fn store_user_id_outside_userdata_is_a_wildcard() {
+        let d = tempfile::tempdir().unwrap();
+        let e = env(d.path());
+        touch(&d.path().join("Steam/userdata/39734721/x"), "");
+        let mut g = game(Source::Steam, "1245620", "Elden Ring");
+        g.install_dir = Some(PathBuf::from("/lib/steamapps/common/ELDEN RING"));
+        let en = entry(&[]);
+        let got = expand("<winAppData>/EldenRing/<storeUserId>", &g, &en, &e);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].ends_with("/AppData/Roaming/EldenRing/*"), "{got:?}");
+        // Inside userdata the account ids are still used.
+        let got = expand("<root>/userdata/<storeUserId>/1245620/remote", &g, &en, &e);
+        assert!(
+            got.iter().any(|p| p.contains("/userdata/39734721/")),
+            "{got:?}"
+        );
+        assert!(got.iter().all(|p| !p.contains('*')), "{got:?}");
+
+        // End to end: the game keeps its saves in a SteamID64 folder under AppData.
+        let id64 = d
+            .path()
+            .join("home/AppData/Roaming/EldenRing/76561198000000001");
+        touch(&id64.join("ER0000.sl2"), "save");
+        let sc = scan(&got_patterns(&g, &en, &e), None);
+        assert_eq!(sc.files.len(), 1);
+        assert!(sc.files[0].path.ends_with("ER0000.sl2"));
+    }
+
+    fn got_patterns(g: &Game, en: &Entry, e: &SaveEnv) -> Vec<String> {
+        let en = Entry {
+            files: vec![FileRule {
+                path: "<winAppData>/EldenRing/<storeUserId>".into(),
+                tags: vec!["save".into()],
+                when: Vec::new(),
+            }],
+            ..en.clone()
+        };
+        patterns_for(g, &[&en], &SavesConfig::default(), e)
+    }
+
+    /// SB-3.
+    #[test]
+    fn parent_components_are_collapsed_when_expanding() {
+        let d = tempfile::tempdir().unwrap();
+        let e = env(d.path());
+        let g = game(Source::Gog, "5", "G");
+        let en = entry(&[]);
+        let low = text(&d.path().join("home/AppData/LocalLow"));
+        assert_eq!(
+            expand("<winLocalAppData>/../LocalLow/Co/G", &g, &en, &e),
+            [format!("{low}/Co/G")]
+        );
+        assert_eq!(collapse_parent("/a/b/../c/./d").as_deref(), Some("/a/c/d"));
+        assert_eq!(collapse_parent("C:/a/b/../../c").as_deref(), Some("C:/c"));
+        // Above the root, or after a wildcard: not a path we can name.
+        assert_eq!(collapse_parent("/../a"), None);
+        assert_eq!(collapse_parent("C:/.."), None);
+        assert_eq!(collapse_parent("/a/*/../b"), None);
+    }
+
+    /// SB-1: running out of walk budget is not silent.
+    #[test]
+    fn running_out_of_walk_budget_sets_over_limit() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..6 {
+            touch(&d.path().join(format!("s/d{i}/f")), "x");
+        }
+        let pat = format!("{}/s/**", text(d.path()));
+        let sc = scan_with_budget(std::slice::from_ref(&pat), None, 3);
+        assert!(sc.over_limit);
+        assert!(
+            sc.warnings.iter().any(|w| w.contains("too many")),
+            "{:?}",
+            sc.warnings
+        );
+        let full = scan(&[pat], None);
+        assert!(!full.over_limit);
+        assert_eq!(full.files.len(), 6);
+    }
+
+    /// SB-5.
+    #[test]
+    fn windows_absolute_paths_need_a_disk_and_a_root() {
+        for ok in [
+            r"C:\Users\a",
+            "C:/Users/a",
+            "d:/x",
+            r"\\?\C:\Users\a",
+            "C:/",
+        ] {
+            assert!(windows_disk_rest(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            r"C:Users\a",
+            "C:a",
+            "C:",
+            "/Users/a",
+            r"\Users\a",
+            r"\\server\share\a",
+            r"\\?\UNC\server\share",
+            "relative/a",
+            "",
+        ] {
+            assert!(windows_disk_rest(bad).is_none(), "{bad}");
+        }
+        assert_eq!(windows_disk_rest(r"C:\Users\a"), Some(r"Users\a"));
+        // The pattern side agrees: `C:Users` is not read as `C:/Users`.
+        assert!(split_root("C:Users/a").is_none());
+        assert!(!covers("C:/Users", Path::new("C:Users/a")));
+        assert!(split_root("C:/Users/a").is_some());
     }
 }
