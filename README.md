@@ -6,6 +6,8 @@ and switches audio profiles (output device, per-app volume) while a game or app 
 
 Status: early development (M0, runs on a mock platform on macOS/Linux).
 
+**[User guide](docs/USER_GUIDE.md)**
+
 ## Crates
 
 - `respawn-core`: models, library parsers, play-time tracker, audio profile engine, storage, background service.
