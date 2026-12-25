@@ -1,16 +1,22 @@
 # Respawn
 
 A game hub for Windows, written in Rust with [gpui-kit](https://crates.io/crates/gpui-kit).
-It gathers your Steam, Epic and GOG libraries into one cover grid, launches games, tracks play time,
-and switches audio profiles (output device, per-app volume) while a game or app is running.
+It gathers your Steam, Epic, GOG, Ubisoft and Battle.net libraries (plus games you add by hand) into one
+cover grid, launches games, tracks play time, and switches audio profiles (output device, per-app volume)
+while a game or app is running. It also has Game Mode, save-game backup, and gacha history and HoYoLAB
+notes for HoYoverse games.
 
-Status: early development (M0, runs on a mock platform on macOS/Linux).
+Status: [v0.1.0](https://github.com/duchuynguyen93/respawn/releases/tag/v0.1.0) is released; milestones M0 to M5
+are implemented (see `docs/plans/`). The Windows parts have not yet been verified on a real PC.
+On macOS/Linux the app runs on a mock platform, for development.
+
+**[User guide](docs/USER_GUIDE.md)**
 
 ## Crates
 
 - `respawn-core`: models, library parsers, play-time tracker, audio profile engine, storage, background service.
-- `respawn-win`: Windows platform backend (M1).
-- `respawn-probe`: diagnostic dump of everything the backend can detect (M1).
+- `respawn-win`: Windows platform backend.
+- `respawn-probe`: diagnostic dump of everything the backend can detect.
 - `respawn-app`: the GPUI application.
 
 ## Build
